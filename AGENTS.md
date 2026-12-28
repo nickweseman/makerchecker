@@ -22,6 +22,11 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
     - **`agy`**: `agy.exe --output-format json --no-server --disable-slash-commands` with prompt on stdin (omit `-p` when piping stdin, because `-p` consumes the next argument as its prompt string).
     - **`claude`**: `claude.exe -p --output-format json --no-session-persistence --strict-mcp-config --permission-prompts none` with prompt on stdin and `ANTHROPIC_API_KEY` unset.
     - **GitHub self-review gotcha**: Because both Maker and Checker authenticate as `nickweseman`, `CHECKER.md` instructs posting reviews via `gh pr comment` (not `gh pr review --approve`/`--request-changes`, which GitHub rejects on self-authored PRs).
+- **Phase 3 (Python Runner on Nick's PC): DONE (14/14 unit tests + verified live).**
+  - Pure Python 3.14 stdlib package (`runner/`), zero external dependencies.
+  - CLI commands: `python -m runner init-config`, `python -m runner status [--check-quota]`, `python -m runner ensure-labels <owner/repo>`, `python -m runner once`, `python -m runner run`.
+  - Unit tests (`python -m unittest discover -s tests -v`): **14/14 passing** (config validation, `persistent`/`round_robin` persistence, agy/Claude quota thresholds, `ANTHROPIC_API_KEY` stripping, verdict/maker-status parsers, pre-existing item guard, quota parking + dashboard `reassign_requests`, 3-round defect cap, unparseable-verdict single retry, read-only checker discard+flag, crash recovery relaunch-once-then-escalate, merge gate squash-merge + conflict-to-maker routing).
+  - Verified live on this PC: `init-config`, `status --check-quota` (live `CredReadW` active account `controlman756@gmail.com`, GUI process/window detection, live Claude + active agy quotas), and `once` (atomic `config.json`/`state.json` under `C:\Users\nickw\makerchecker\`).
 
 ## Phase 0 Spike Results (2026-12-27)
 
@@ -42,8 +47,11 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - `.github/PULL_REQUEST_TEMPLATE.md`: PR template with `Closes #<n>`, acceptance-criteria evidence bundle table, verification run, and maker checklist.
 - `MAKER.md`: Model-neutral Maker instructions (branch `mc/issue-<n>`, rebase, evidence bundle, escalation rules, final `MAKER_STATUS: READY|NEEDS-NICK` line).
 - `CHECKER.md`: Model-neutral Checker instructions (read-only verification, independent test run, `gh pr comment` review, exact final `VERDICT: APPROVED|DEFECTS|NEEDS-NICK` line).
+- `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `accounts.py`, `quota.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
+- `tests/test_runner.py`: Unit tests for runner guardrails, parsers, and state machine (`python -m unittest discover -s tests -v`).
 
 ## Where work picks up next
 
-1. **Phase 3**: Runner script on Nick's PC (poll watched repos, launch `agy`/`claude` via stdin adapters, guardrails, quota preflight, merge gate, headless account switch without GUI relaunch, crash recovery, logging).
-2. **Phase 4**: PC-hosted dashboard at `makerchecker.nickweseman.com` behind Cloudflare Access PIN.
+1. **Phase 4**: PC-hosted dashboard at `makerchecker.nickweseman.com` (loopback bind, Cloudflare Access PIN first, then tunnel route) reading `%USERPROFILE%\makerchecker\state.json` and writing `%USERPROFILE%\makerchecker\config.json` (maker/checker selectors, persistent/round-robin mode, GitHub repo dropdown + watch list, quota + account-expiry display, parked-item Reassign button, pre-existing item confirmation).
+2. **Phase 5**: Muse scheduled poll for merged / `needs-nick` across watched repos.
+3. **Phase 6**: Add `nickweseman/lift_log` to the watch list and run one small feature end-to-end (plus forced quota-park and mid-round restart recovery tests).

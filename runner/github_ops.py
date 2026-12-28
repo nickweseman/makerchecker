@@ -1,0 +1,228 @@
+"""GitHub CLI (`gh`) operations for labels, issues, PRs, comments, and squash merges."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from dataclasses import dataclass
+from typing import Any
+
+from .config import STATE_LABELS
+
+
+@dataclass
+class QueueItem:
+    repo: str
+    kind: str  # "issue" or "pr"
+    number: int
+    title: str
+    body: str
+    labels: list[str]
+    action_label: str  # "needs-maker", "needs-checker", "approved"
+    labeled_at: str  # ISO-8601 timestamp for FIFO ordering
+    head_branch: str = ""
+    linked_issue: int | None = None
+
+
+class GitHubClient:
+    """Thin wrapper around the `gh` CLI (uses Nick's authenticated gh session)."""
+
+    def _run(self, args: list[str], timeout: int = 30) -> str:
+        proc = subprocess.run(
+            ["gh", *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"gh {' '.join(args[:4])} failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+        return proc.stdout
+
+    def ensure_labels(self, repo: str) -> list[str]:
+        """Auto-create the four state labels if missing. Returns list of created labels."""
+        raw = self._run(["label", "list", "--repo", repo, "--limit", "100", "--json", "name"])
+        existing = {item["name"].lower() for item in json.loads(raw or "[]")}
+        created: list[str] = []
+        for name, (color, desc) in STATE_LABELS.items():
+            if name.lower() not in existing:
+                self._run(
+                    [
+                        "label",
+                        "create",
+                        name,
+                        "--repo",
+                        repo,
+                        "--color",
+                        color,
+                        "--description",
+                        desc,
+                    ]
+                )
+                created.append(name)
+        return created
+
+    def get_default_branch(self, repo: str) -> str:
+        raw = self._run(["repo", "view", repo, "--json", "defaultBranchRef"])
+        data = json.loads(raw)
+        return str(data["defaultBranchRef"]["name"])
+
+    def get_label_applied_time(self, repo: str, number: int, label_name: str, fallback: str) -> str:
+        """Return ISO timestamp when `label_name` was most recently applied to issue/PR `number`."""
+        try:
+            raw = self._run(
+                [
+                    "api",
+                    f"repos/{repo}/issues/{number}/events?per_page=100",
+                ]
+            )
+            events = json.loads(raw or "[]")
+            matched = [
+                e.get("created_at", "")
+                for e in events
+                if e.get("event") == "labeled"
+                and (e.get("label") or {}).get("name") == label_name
+                and e.get("created_at")
+            ]
+            if matched:
+                return str(matched[-1])
+        except Exception:
+            pass
+        return fallback
+
+    def list_actionable_items(self, repo: str) -> list[QueueItem]:
+        """List open issues and PRs carrying actionable state labels (never `needs-nick`)."""
+        items: list[QueueItem] = []
+
+        # 1. Open PRs with approved / needs-checker / needs-maker
+        pr_raw = self._run(
+            [
+                "pr",
+                "list",
+                "--repo",
+                repo,
+                "--state",
+                "open",
+                "--limit",
+                "50",
+                "--json",
+                "number,title,body,labels,headRefName,updatedAt",
+            ]
+        )
+        for pr in json.loads(pr_raw or "[]"):
+            labels = [lbl["name"] for lbl in pr.get("labels", [])]
+            if "needs-nick" in labels:
+                continue
+            action = next((l for l in ("approved", "needs-checker", "needs-maker") if l in labels), None)
+            if not action:
+                continue
+            ts = self.get_label_applied_time(repo, int(pr["number"]), action, str(pr.get("updatedAt", "")))
+            items.append(
+                QueueItem(
+                    repo=repo,
+                    kind="pr",
+                    number=int(pr["number"]),
+                    title=str(pr.get("title", "")),
+                    body=str(pr.get("body", "")),
+                    labels=labels,
+                    action_label=action,
+                    labeled_at=ts,
+                    head_branch=str(pr.get("headRefName", "")),
+                )
+            )
+
+        # 2. Open issues with needs-maker
+        issue_raw = self._run(
+            [
+                "issue",
+                "list",
+                "--repo",
+                repo,
+                "--state",
+                "open",
+                "--label",
+                "needs-maker",
+                "--limit",
+                "50",
+                "--json",
+                "number,title,body,labels,updatedAt",
+            ]
+        )
+        for iss in json.loads(issue_raw or "[]"):
+            labels = [lbl["name"] for lbl in iss.get("labels", [])]
+            if "needs-nick" in labels:
+                continue
+            ts = self.get_label_applied_time(repo, int(iss["number"]), "needs-maker", str(iss.get("updatedAt", "")))
+            items.append(
+                QueueItem(
+                    repo=repo,
+                    kind="issue",
+                    number=int(iss["number"]),
+                    title=str(iss.get("title", "")),
+                    body=str(iss.get("body", "")),
+                    labels=labels,
+                    action_label="needs-maker",
+                    labeled_at=ts,
+                )
+            )
+
+        return items
+
+    def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+        raw = self._run(
+            ["issue", "view", str(number), "--repo", repo, "--json", "number,title,body,labels,state"]
+        )
+        return json.loads(raw)
+
+    def get_pr(self, repo: str, number: int) -> dict[str, Any]:
+        raw = self._run(
+            [
+                "pr",
+                "view",
+                str(number),
+                "--repo",
+                repo,
+                "--json",
+                "number,title,body,labels,state,headRefName,headRefOid,mergeable,mergeStateStatus,comments",
+            ]
+        )
+        return json.loads(raw)
+
+    def find_open_pr_for_branch(self, repo: str, branch: str) -> dict[str, Any] | None:
+        raw = self._run(
+            [
+                "pr",
+                "list",
+                "--repo",
+                repo,
+                "--state",
+                "open",
+                "--head",
+                branch,
+                "--json",
+                "number,title,body,labels,headRefName,headRefOid,mergeable",
+            ]
+        )
+        prs = json.loads(raw or "[]")
+        return prs[0] if prs else None
+
+    def add_label(self, repo: str, kind: str, number: int, label: str) -> None:
+        cmd = "pr" if kind == "pr" else "issue"
+        self._run([cmd, "edit", str(number), "--repo", repo, "--add-label", label])
+
+    def remove_label(self, repo: str, kind: str, number: int, label: str) -> None:
+        cmd = "pr" if kind == "pr" else "issue"
+        self._run([cmd, "edit", str(number), "--repo", repo, "--remove-label", label])
+
+    def flip_label(self, repo: str, kind: str, number: int, remove_lbl: str, add_lbl: str) -> None:
+        cmd = "pr" if kind == "pr" else "issue"
+        self._run([cmd, "edit", str(number), "--repo", repo, "--remove-label", remove_lbl, "--add-label", add_lbl])
+
+    def comment(self, repo: str, kind: str, number: int, body: str) -> None:
+        cmd = "pr" if kind == "pr" else "issue"
+        self._run([cmd, "comment", str(number), "--repo", repo, "--body", body])
+
+    def squash_merge(self, repo: str, pr_number: int) -> None:
+        self._run(["pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"])

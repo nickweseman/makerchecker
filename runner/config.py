@@ -1,0 +1,313 @@
+"""Configuration, paths, atomic JSON I/O, single-instance lock, and audit logging."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SELF_REPO = "nickweseman/makerchecker"
+
+VALID_AGENTS = (
+    "claude",
+    "agy:trumpernickel2@yahoo.com",
+    "agy:controlman756@gmail.com",
+    "agy:nick.weseman@gmail.com",
+)
+
+VALID_MODES = ("persistent", "round_robin")
+
+STATE_LABELS = {
+    "needs-maker": ("1D76DB", "Ready for Maker agent to implement or fix"),
+    "needs-checker": ("FBCA04", "Ready for Checker agent to independently verify"),
+    "needs-nick": ("D93F0B", "Escalated to Nick for a decision"),
+    "approved": ("0E8A16", "Verified by Checker and eligible for auto-merge"),
+}
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def get_home_dir() -> Path:
+    override = os.environ.get("MAKERCHECKER_HOME")
+    if override:
+        return Path(override)
+    return Path.home() / "makerchecker"
+
+
+def get_repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def get_config_path(home: Path | None = None) -> Path:
+    return (home or get_home_dir()) / "config.json"
+
+
+def get_state_path(home: Path | None = None) -> Path:
+    return (home or get_home_dir()) / "state.json"
+
+
+def get_lock_path(home: Path | None = None) -> Path:
+    return (home or get_home_dir()) / "runner.lock"
+
+
+def get_log_path(home: Path | None = None) -> Path:
+    return (home or get_home_dir()) / "logs" / "runner.jsonl"
+
+
+def get_repos_dir(home: Path | None = None) -> Path:
+    return (home or get_home_dir()) / "repos"
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    """Atomically write JSON to path using temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, indent=2, sort_keys=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    if not path.exists():
+        return default
+    with path.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def is_agy_agent(agent: str) -> bool:
+    return agent.startswith("agy:")
+
+
+def agy_email(agent: str) -> str:
+    if not is_agy_agent(agent):
+        raise ValueError(f"Not an agy agent: {agent}")
+    return agent.split(":", 1)[1]
+
+
+@dataclass
+class WatchedRepo:
+    repo: str
+    added_at: str = ""
+    confirmed_preexisting: list[int] = field(default_factory=list)
+    test_command: str = ""
+
+    @classmethod
+    def from_raw(cls, raw: Any) -> "WatchedRepo":
+        if isinstance(raw, str):
+            return cls(repo=raw.strip())
+        if isinstance(raw, dict):
+            return cls(
+                repo=str(raw.get("repo", "")).strip(),
+                added_at=str(raw.get("added_at", "")).strip(),
+                confirmed_preexisting=[int(x) for x in raw.get("confirmed_preexisting", [])],
+                test_command=str(raw.get("test_command", "")).strip(),
+            )
+        raise ValueError(f"Invalid watched_repos entry: {raw!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo": self.repo,
+            "added_at": self.added_at,
+            "confirmed_preexisting": list(self.confirmed_preexisting),
+            "test_command": self.test_command,
+        }
+
+
+@dataclass
+class RunnerConfig:
+    maker: str = "claude"
+    checker: str = "agy:controlman756@gmail.com"
+    mode: str = "persistent"
+    watched_repos: list[WatchedRepo] = field(default_factory=list)
+    poll_interval_seconds: int = 180
+    maker_timeout_seconds: int = 3600
+    checker_timeout_seconds: int = 1800
+    reassign_requests: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def validate(self) -> list[str]:
+        errors: list[str] = []
+        if self.maker not in VALID_AGENTS:
+            errors.append(f"Invalid maker '{self.maker}'. Must be one of: {', '.join(VALID_AGENTS)}")
+        if self.checker not in VALID_AGENTS:
+            errors.append(f"Invalid checker '{self.checker}'. Must be one of: {', '.join(VALID_AGENTS)}")
+        if self.maker == self.checker:
+            errors.append(f"Maker and checker cannot be identical ('{self.maker}')")
+        if self.mode not in VALID_MODES:
+            errors.append(f"Invalid mode '{self.mode}'. Must be one of: {', '.join(VALID_MODES)}")
+        for wr in self.watched_repos:
+            if not wr.repo or "/" not in wr.repo:
+                errors.append(f"Invalid watched repo slug: '{wr.repo}'")
+            elif wr.repo.lower() == SELF_REPO.lower():
+                errors.append(f"Watched repo '{wr.repo}' is excluded (system repo cannot modify itself)")
+        if self.poll_interval_seconds < 10:
+            errors.append("poll_interval_seconds must be >= 10")
+        if self.maker_timeout_seconds < 30:
+            errors.append("maker_timeout_seconds must be >= 30")
+        if self.checker_timeout_seconds < 30:
+            errors.append("checker_timeout_seconds must be >= 30")
+        return errors
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "maker": self.maker,
+            "checker": self.checker,
+            "mode": self.mode,
+            "watched_repos": [w.to_dict() for w in self.watched_repos],
+            "poll_interval_seconds": self.poll_interval_seconds,
+            "maker_timeout_seconds": self.maker_timeout_seconds,
+            "checker_timeout_seconds": self.checker_timeout_seconds,
+            "reassign_requests": self.reassign_requests,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "RunnerConfig":
+        watched = [WatchedRepo.from_raw(x) for x in data.get("watched_repos", [])]
+        return cls(
+            maker=str(data.get("maker", "claude")),
+            checker=str(data.get("checker", "agy:controlman756@gmail.com")),
+            mode=str(data.get("mode", "persistent")),
+            watched_repos=watched,
+            poll_interval_seconds=int(data.get("poll_interval_seconds", 180)),
+            maker_timeout_seconds=int(data.get("maker_timeout_seconds", 3600)),
+            checker_timeout_seconds=int(data.get("checker_timeout_seconds", 1800)),
+            reassign_requests=dict(data.get("reassign_requests", {})),
+        )
+
+
+def load_config(home: Path | None = None) -> RunnerConfig:
+    path = get_config_path(home)
+    raw = read_json(path)
+    if raw is None:
+        return RunnerConfig()
+    cfg = RunnerConfig.from_dict(raw)
+    errors = cfg.validate()
+    if errors:
+        raise ValueError("Invalid config.json: " + "; ".join(errors))
+    return cfg
+
+
+def init_default_config(home: Path | None = None, overwrite: bool = False) -> Path:
+    path = get_config_path(home)
+    if path.exists() and not overwrite:
+        return path
+    cfg = RunnerConfig()
+    atomic_write_json(path, cfg.to_dict())
+    return path
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+class RunnerLock:
+    """PID-based single-instance lock file with stale-lock cleanup."""
+
+    def __init__(self, home: Path | None = None):
+        self.path = get_lock_path(home)
+        self._acquired = False
+
+    def acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists():
+            existing = read_json(self.path, default={})
+            old_pid = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
+            if old_pid and old_pid != os.getpid() and is_pid_alive(old_pid):
+                raise RuntimeError(f"Another runner instance is already running (PID {old_pid})")
+        atomic_write_json(self.path, {"pid": os.getpid(), "started_at": utc_now_iso()})
+        self._acquired = True
+
+    def release(self) -> None:
+        if self._acquired:
+            try:
+                existing = read_json(self.path, default={})
+                if isinstance(existing, dict) and existing.get("pid") == os.getpid():
+                    self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._acquired = False
+
+    def __enter__(self) -> "RunnerLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.release()
+
+
+class AuditLogger:
+    """Append-only JSONL audit logger that also maintains an in-memory tail for state.json."""
+
+    def __init__(self, home: Path | None = None, max_tail: int = 200):
+        self.path = get_log_path(home)
+        self.max_tail = max_tail
+        self.tail: list[dict[str, Any]] = []
+
+    def load_existing_tail(self) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        lines: list[dict[str, Any]] = []
+        with self.path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    lines.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        self.tail = lines[-self.max_tail :]
+        return list(self.tail)
+
+    def log(self, event: str, message: str, **fields: Any) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "ts": utc_now_iso(),
+            "event": event,
+            "message": message,
+        }
+        if fields:
+            entry["data"] = fields
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        self.tail.append(entry)
+        if len(self.tail) > self.max_tail:
+            self.tail = self.tail[-self.max_tail :]
+        return entry

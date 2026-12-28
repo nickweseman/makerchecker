@@ -1,0 +1,236 @@
+"""Model-neutral prompt builders, CLI adapters (agy & claude via stdin), and verdict parsers."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from .config import get_repo_root, is_agy_agent
+from .quota import clean_claude_env, find_agy_exe, find_claude_exe
+
+_VERDICT_RE = re.compile(r"^VERDICT:\s*(APPROVED|DEFECTS|NEEDS-NICK)$")
+_MAKER_STATUS_RE = re.compile(r"^MAKER_STATUS:\s*(READY|NEEDS-NICK)$")
+
+
+@dataclass
+class AgentRunResult:
+    ok: bool
+    agent: str
+    role: str
+    response_text: str
+    exit_code: int
+    timed_out: bool = False
+    error: str = ""
+    raw_stdout: str = ""
+    raw_stderr: str = ""
+
+
+def load_role_prompt(role: str) -> str:
+    root = get_repo_root()
+    filename = "MAKER.md" if role == "maker" else "CHECKER.md"
+    return (root / filename).read_text(encoding="utf-8")
+
+
+def build_maker_prompt(
+    repo: str,
+    default_branch: str,
+    issue_number: int,
+    issue_title: str,
+    issue_body: str,
+    round_num: int,
+    pr_number: int | None = None,
+    latest_checker_review: str = "",
+    conflict_notice: str = "",
+) -> str:
+    role_text = load_role_prompt("maker")
+    parts = [
+        role_text.strip(),
+        "\n---\n## Runtime Context\n",
+        f"- **Repository:** `{repo}`",
+        f"- **Default branch:** `{default_branch}`",
+        f"- **Issue:** `#{issue_number}` — {issue_title}",
+        f"- **Target branch:** `mc/issue-{issue_number}`",
+        f"- **Round:** {round_num}",
+    ]
+    if pr_number is not None:
+        parts.append(f"- **Existing PR:** `#{pr_number}`")
+    parts.append("\n### Issue Body\n\n" + (issue_body.strip() or "(empty)"))
+    if conflict_notice:
+        parts.append("\n### Merge Conflict Notice\n\n" + conflict_notice.strip())
+    if latest_checker_review:
+        parts.append("\n### Latest Checker Review to Address\n\n" + latest_checker_review.strip())
+    return "\n".join(parts) + "\n"
+
+
+def build_checker_prompt(
+    repo: str,
+    default_branch: str,
+    issue_number: int,
+    issue_title: str,
+    issue_body: str,
+    pr_number: int,
+    pr_title: str,
+    pr_body: str,
+    round_num: int,
+    is_conflict_delta: bool = False,
+) -> str:
+    role_text = load_role_prompt("checker")
+    parts = [
+        role_text.strip(),
+        "\n---\n## Runtime Context\n",
+        f"- **Repository:** `{repo}`",
+        f"- **Default branch:** `{default_branch}`",
+        f"- **Linked Issue:** `#{issue_number}` — {issue_title}",
+        f"- **Pull Request:** `#{pr_number}` — {pr_title}",
+        f"- **Review Round:** {round_num}",
+        f"- **Conflict Delta Review:** {'YES — verify mechanical conflict resolution preserved both PR criteria and default branch changes; escalate semantic conflicts with VERDICT: NEEDS-NICK.' if is_conflict_delta else 'No'}",
+        "\n### Linked Issue Body\n\n" + (issue_body.strip() or "(empty)"),
+        "\n### Pull Request Body\n\n" + (pr_body.strip() or "(empty)"),
+    ]
+    return "\n".join(parts) + "\n"
+
+
+def _last_non_empty_line(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def parse_verdict(text: str) -> str | None:
+    """Parse exact final verdict line: APPROVED, DEFECTS, or NEEDS-NICK."""
+    last = _last_non_empty_line(text)
+    m = _VERDICT_RE.match(last)
+    return m.group(1) if m else None
+
+
+def parse_maker_status(text: str) -> str | None:
+    """Parse exact final maker status line: READY or NEEDS-NICK."""
+    last = _last_non_empty_line(text)
+    m = _MAKER_STATUS_RE.match(last)
+    return m.group(1) if m else None
+
+
+def build_cli_command(agent: str, role: str) -> tuple[list[str], dict[str, str] | None]:
+    """Build the verified stdin-based CLI command and env for agy or claude."""
+    if agent == "claude":
+        exe = find_claude_exe()
+        if not exe:
+            raise FileNotFoundError("claude.exe not found")
+        cmd = [
+            str(exe),
+            "-p",
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--permission-prompts",
+            "none",
+        ]
+        if role == "maker":
+            cmd.extend(["--permission-mode", "bypassPermissions"])
+        else:
+            # Checker is read-only + shell tests/gh comment; runner also verifies git status.
+            cmd.extend(["--permission-mode", "bypassPermissions", "--disallowedTools", "Edit", "Write", "NotebookEdit"])
+        return cmd, clean_claude_env()
+
+    if is_agy_agent(agent):
+        exe = find_agy_exe()
+        if not exe:
+            raise FileNotFoundError("agy.exe not found")
+        # Verified in Phase 2: omit -p when piping prompt via stdin so -p doesn't swallow the next flag.
+        cmd = [
+            str(exe),
+            "--output-format",
+            "json",
+            "--no-server",
+            "--disable-slash-commands",
+            "--dangerously-skip-permissions",
+        ]
+        return cmd, None
+
+    raise ValueError(f"Unsupported agent: {agent}")
+
+
+def extract_cli_response(agent: str, raw_stdout: str) -> tuple[bool, str, str]:
+    """Extract (ok, response_text, error) from JSON stdout of agy or claude."""
+    text = raw_stdout.strip()
+    if not text:
+        return False, "", "Empty stdout from agent CLI"
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return False, text, f"Non-JSON stdout from agent CLI: {exc}"
+
+    if agent == "claude":
+        is_error = bool(data.get("is_error"))
+        result = str(data.get("result") or "")
+        return (not is_error), result, (result if is_error else "")
+
+    status = str(data.get("status") or "")
+    response = str(data.get("response") or "")
+    ok = status == "SUCCESS"
+    return ok, response, ("" if ok else f"agy status={status}: {response}")
+
+
+def run_agent_cli(
+    agent: str,
+    role: str,
+    prompt: str,
+    cwd: Path,
+    timeout_seconds: int,
+    on_pid: Callable[[int], None] | None = None,
+) -> AgentRunResult:
+    """Launch agy or claude headless with prompt on stdin, enforcing timeout and tracking PID."""
+    cmd, env = build_cli_command(agent, role)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    if on_pid is not None:
+        on_pid(proc.pid)
+
+    try:
+        stdout, stderr = proc.communicate(input=prompt, timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        return AgentRunResult(
+            ok=False,
+            agent=agent,
+            role=role,
+            response_text="",
+            exit_code=-1,
+            timed_out=True,
+            error=f"{role} session timed out after {timeout_seconds}s",
+            raw_stdout=stdout or "",
+            raw_stderr=stderr or "",
+        )
+
+    ok, response_text, err = extract_cli_response(agent, stdout or "")
+    if proc.returncode != 0 and ok:
+        ok = False
+        err = f"Non-zero exit code {proc.returncode}: {(stderr or '').strip()}"
+    return AgentRunResult(
+        ok=ok,
+        agent=agent,
+        role=role,
+        response_text=response_text,
+        exit_code=proc.returncode,
+        timed_out=False,
+        error=err,
+        raw_stdout=stdout or "",
+        raw_stderr=stderr or "",
+    )
