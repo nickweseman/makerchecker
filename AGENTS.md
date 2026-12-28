@@ -8,9 +8,9 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - **Phase 0 spike: 7/7 PASS.**
   - `agy` CLI `1.6.4` installed at `C:\Users\nickw\AppData\Local\agy\bin\agy.exe` (added to User PATH).
   - Verified live across all 3 accounts (`trumpernickel2@yahoo.com`, `nick.weseman@gmail.com`, `controlman756@gmail.com`): `switch-agy.ps1`, `agy usage --json`, and `agy -p ... --no-server` all follow the switched account.
-- **Phase 1 (Issue/PR templates): Created locally; awaiting GitHub repo creation & push for live check.**
-  - Local git repo initialized on `master` with `.gitignore`, `.gitattributes`, `.github/ISSUE_TEMPLATE/maker-checker.md`, and `.github/PULL_REQUEST_TEMPLATE.md`.
-  - Remote `nickweseman/makerchecker` does not exist on GitHub yet (need Nick's choice: private vs public before creating and pushing).
+- **Phase 1 (Issue/PR templates): DONE (verified live on GitHub).**
+  - Public GitHub repo created at `https://github.com/nickweseman/makerchecker` (default branch `master`, remote `origin`).
+  - Verified live via GitHub GraphQL API (`issueTemplates` + `pullRequestTemplates`): GitHub parses both `.github/ISSUE_TEMPLATE/maker-checker.md` (`"Maker-Checker Feature / Task"`, title prefix `"[MC] "`) and `.github/PULL_REQUEST_TEMPLATE.md`.
 
 ## Phase 0 Spike Results (2026-12-27)
 
@@ -32,5 +32,5 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Where work picks up next
 
-1. Create `nickweseman/makerchecker` on GitHub (confirm private vs public with Nick), push `master`, and verify the issue/PR templates render live on GitHub (completes Phase 1 live verification).
-2. Proceed to **Phase 2**: model-neutral `MAKER.md` and `CHECKER.md` instruction files in the repo.
+1. **Phase 2**: Model-neutral `MAKER.md` and `CHECKER.md` instruction files in the repo (demonstrated live with both `agy -p` and `claude -p`, and documented in `AGENTS.md`).
+2. **Phase 3**: Runner script on Nick's PC (poll watched repos, launch, guardrails, quota preflight, merge gate, headless account switch without GUI relaunch, logging).
