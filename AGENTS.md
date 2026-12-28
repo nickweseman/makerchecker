@@ -11,6 +11,17 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - **Phase 1 (Issue/PR templates): DONE (verified live on GitHub).**
   - Public GitHub repo created at `https://github.com/nickweseman/makerchecker` (default branch `master`, remote `origin`).
   - Verified live via GitHub GraphQL API (`issueTemplates` + `pullRequestTemplates`): GitHub parses both `.github/ISSUE_TEMPLATE/maker-checker.md` (`"Maker-Checker Feature / Task"`, title prefix `"[MC] "`) and `.github/PULL_REQUEST_TEMPLATE.md`.
+- **Phase 2 (Model-neutral `MAKER.md` & `CHECKER.md`): DONE (verified live on both `agy` and `claude`).**
+  - Dry-run verified 4/4 live with the exact same role files fed to both CLIs:
+    - `agy` Checker: `status=SUCCESS`, caught failing `A2`, exact final line `VERDICT: DEFECTS`.
+    - `claude` Checker: `is_error=False`, caught failing `A2`, exact final line `VERDICT: DEFECTS`.
+    - `agy` Maker: `status=SUCCESS`, output `Closes #42` + `A1`/`A2` evidence bundle, exact final line `MAKER_STATUS: READY`.
+    - `claude` Maker: `is_error=False`, output `Closes #42` + `A1`/`A2` evidence bundle, exact final line `MAKER_STATUS: READY`.
+  - **Phase 3 runner CLI invocation findings (verified live):**
+    - Pipe large prompts via **stdin** on both CLIs to avoid Windows command-line quoting/length issues.
+    - **`agy`**: `agy.exe --output-format json --no-server --disable-slash-commands` with prompt on stdin (omit `-p` when piping stdin, because `-p` consumes the next argument as its prompt string).
+    - **`claude`**: `claude.exe -p --output-format json --no-session-persistence --strict-mcp-config --permission-prompts none` with prompt on stdin and `ANTHROPIC_API_KEY` unset.
+    - **GitHub self-review gotcha**: Because both Maker and Checker authenticate as `nickweseman`, `CHECKER.md` instructs posting reviews via `gh pr comment` (not `gh pr review --approve`/`--request-changes`, which GitHub rejects on self-authored PRs).
 
 ## Phase 0 Spike Results (2026-12-27)
 
@@ -29,8 +40,10 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - `maker-checker-spec.md`: Design spec (maintained by Muse).
 - `.github/ISSUE_TEMPLATE/maker-checker.md`: Issue template with mini-spec, size/lane, binary acceptance criteria (`A1`, `A2`, ...), and verification/safety checks.
 - `.github/PULL_REQUEST_TEMPLATE.md`: PR template with `Closes #<n>`, acceptance-criteria evidence bundle table, verification run, and maker checklist.
+- `MAKER.md`: Model-neutral Maker instructions (branch `mc/issue-<n>`, rebase, evidence bundle, escalation rules, final `MAKER_STATUS: READY|NEEDS-NICK` line).
+- `CHECKER.md`: Model-neutral Checker instructions (read-only verification, independent test run, `gh pr comment` review, exact final `VERDICT: APPROVED|DEFECTS|NEEDS-NICK` line).
 
 ## Where work picks up next
 
-1. **Phase 2**: Model-neutral `MAKER.md` and `CHECKER.md` instruction files in the repo (demonstrated live with both `agy -p` and `claude -p`, and documented in `AGENTS.md`).
-2. **Phase 3**: Runner script on Nick's PC (poll watched repos, launch, guardrails, quota preflight, merge gate, headless account switch without GUI relaunch, logging).
+1. **Phase 3**: Runner script on Nick's PC (poll watched repos, launch `agy`/`claude` via stdin adapters, guardrails, quota preflight, merge gate, headless account switch without GUI relaunch, crash recovery, logging).
+2. **Phase 4**: PC-hosted dashboard at `makerchecker.nickweseman.com` behind Cloudflare Access PIN.
