@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Node
+node_modules/
+
+# Local runtime / secrets (never commit tokens, configs, or runtime state)
+.env
+.env.*
+*.log
+config.json
+state.json
+*.lock
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
