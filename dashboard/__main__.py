@@ -6,10 +6,20 @@ import argparse
 import os
 import sys
 
+from runner.config import (
+    atomic_write_json,
+    configure_windowless_stdio,
+    get_home_dir,
+    read_json,
+    terminate_pid,
+    utc_now_iso,
+)
+
 from .server import DEFAULT_HOST, DEFAULT_PORT, create_server
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_windowless_stdio("dashboard.log")
     parser = argparse.ArgumentParser(prog="python -m dashboard", description="Maker-Checker Dashboard Server")
     parser.add_argument(
         "--host",
@@ -22,9 +32,22 @@ def main(argv: list[str] | None = None) -> int:
         default=int(os.environ.get("MAKERCHECKER_DASHBOARD_PORT", str(DEFAULT_PORT))),
         help=f"Port (default: {DEFAULT_PORT})",
     )
+    parser.add_argument(
+        "--replace",
+        action="store_true",
+        help="Terminate any existing dashboard PID before binding",
+    )
     args = parser.parse_args(argv)
 
+    pid_path = get_home_dir() / "dashboard.pid"
+    if args.replace and pid_path.exists():
+        existing = read_json(pid_path, default={})
+        old_pid = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
+        if old_pid:
+            terminate_pid(old_pid)
+
     server = create_server(host=args.host, port=args.port)
+    atomic_write_json(pid_path, {"pid": os.getpid(), "started_at": utc_now_iso(), "port": args.port})
     print(f"Maker-Checker dashboard listening on http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()
@@ -32,6 +55,12 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()
+        try:
+            existing = read_json(pid_path, default={})
+            if isinstance(existing, dict) and existing.get("pid") == os.getpid():
+                pid_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     return 0
 
 

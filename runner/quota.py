@@ -18,7 +18,7 @@ from .accounts import (
     restore_agy_account_if_safe,
     switch_agy_headless,
 )
-from .config import agy_email, is_agy_agent, utc_now_iso
+from .config import NO_WINDOW, agy_email, is_agy_agent, utc_now_iso
 
 # Spec thresholds (Nick, Dec 27, 2026)
 AGY_MIN_5H_PCT = 20.0
@@ -260,6 +260,7 @@ def check_claude_quota(timeout: int = 30) -> QuotaCheckResult:
             timeout=timeout,
             env=clean_claude_env(),
             stdin=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
         )
         if proc.returncode != 0 and not proc.stdout.strip():
             return QuotaCheckResult(
@@ -315,6 +316,7 @@ def check_agy_quota(agent: str, allow_switch: bool = True, timeout: int = 30) ->
             text=True,
             timeout=timeout,
             stdin=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
         )
         if proc.returncode != 0 and not proc.stdout.strip():
             return QuotaCheckResult(

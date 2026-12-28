@@ -3,20 +3,34 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from .config import STATE_LABELS
+from .config import NO_WINDOW, STATE_LABELS
 
 
 def find_gh_exe() -> str:
-    """Resolve gh executable (handles Windows .cmd shims that bare 'gh' misses in subprocess)."""
+    """Resolve gh executable (handles Windows .cmd shims and standard install paths)."""
     for name in ("gh", "gh.exe", "gh.cmd"):
         found = shutil.which(name)
         if found:
             return found
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    candidates = [
+        local_app / "Programs" / "GitHub CLI" / "gh.exe",
+        Path(r"C:\Program Files\GitHub CLI\gh.exe"),
+        Path(r"C:\Program Files (x86)\GitHub CLI\gh.exe"),
+    ]
+    winget_pkgs = local_app / "Microsoft" / "WinGet" / "Packages"
+    if winget_pkgs.is_dir():
+        candidates.extend(winget_pkgs.glob("GitHub.cli*/bin/gh.exe"))
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
     return "gh"
 
 
@@ -46,6 +60,7 @@ class GitHubClient:
             errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"gh {' '.join(args[:4])} failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")

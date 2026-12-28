@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .config import NO_WINDOW
+
 UNIFIED_TARGET = "gemini:antigravity-unified"
 CRED_TYPE_GENERIC = 1
 CRED_PERSIST_LOCAL_MACHINE = 2
@@ -138,6 +140,7 @@ def detect_antigravity_gui() -> GuiStatus:
         capture_output=True,
         text=True,
         timeout=15,
+        creationflags=NO_WINDOW,
     )
     count = 0
     titles: list[str] = []
@@ -202,6 +205,7 @@ def switch_agy_headless(target_email: str) -> str | None:
         capture_output=True,
         text=True,
         timeout=30,
+        creationflags=NO_WINDOW,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"agy-switch failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")

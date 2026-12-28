@@ -9,6 +9,7 @@ import sys
 from . import accounts, quota
 from .config import (
     RunnerLock,
+    configure_windowless_stdio,
     get_config_path,
     get_home_dir,
     get_state_path,
@@ -82,13 +83,14 @@ def cmd_once(_args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_run(_args: argparse.Namespace) -> int:
+def cmd_run(args: argparse.Namespace) -> int:
     engine = RunnerEngine(home=get_home_dir())
-    engine.run_forever()
+    engine.run_forever(replace=bool(getattr(args, "replace", False)))
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_windowless_stdio("runner_console.log")
     parser = argparse.ArgumentParser(prog="python -m runner", description="Maker-Checker Runner")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -108,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     p_once.set_defaults(func=cmd_once)
 
     p_run = sub.add_parser("run", help="Run the continuous polling loop")
+    p_run.add_argument("--replace", action="store_true", help="Terminate any existing runner PID before starting")
     p_run.set_defaults(func=cmd_run)
 
     args = parser.parse_args(argv)

@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from runner import accounts, git_ops, quota
 from runner.config import (
+    NO_WINDOW,
     SELF_REPO,
     VALID_AGENTS,
     VALID_MODES,
@@ -91,6 +92,7 @@ def list_github_repos_via_gh() -> list[dict[str, Any]]:
         errors="replace",
         timeout=45,
         stdin=subprocess.DEVNULL,
+        creationflags=NO_WINDOW,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"gh api user/repos failed: {(proc.stderr or proc.stdout).strip()}")
@@ -145,6 +147,7 @@ def check_repo_contract_files_via_gh(repo: str) -> list[str]:
         errors="replace",
         timeout=20,
         stdin=subprocess.DEVNULL,
+        creationflags=NO_WINDOW,
     )
     if proc.returncode != 0:
         return list(CONTRACT_FILES)

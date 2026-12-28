@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +30,24 @@ STATE_LABELS = {
     "needs-checker": ("FBCA04", "Ready for Checker agent to independently verify"),
     "needs-nick": ("D93F0B", "Escalated to Nick for a decision"),
     "approved": ("0E8A16", "Verified by Checker and eligible for auto-merge"),
+    "fast-lane": ("5319E7", "Maker-only route: skip Checker and auto-merge if tests pass"),
 }
+
+
+NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def configure_windowless_stdio(log_filename: str, home: Path | None = None) -> None:
+    """When launched via pythonw.exe (stdout/stderr are None), redirect to a log file."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    log_dir = (home or get_home_dir()) / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stream = open(log_dir / log_filename, "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
 
 
 def utc_now_iso() -> str:
@@ -237,11 +258,37 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+def terminate_pid(pid: int, wait_seconds: float = 3.0) -> None:
+    """Terminate an existing local process by PID and wait briefly for it to exit."""
+    if pid <= 0 or pid == os.getpid() or not is_pid_alive(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                capture_output=True,
+                creationflags=NO_WINDOW,
+            )
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline and is_pid_alive(pid):
+        time.sleep(0.1)
+    if is_pid_alive(pid) and os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/PID", str(pid)],
+            capture_output=True,
+            creationflags=NO_WINDOW,
+        )
+        time.sleep(0.2)
+
+
 class RunnerLock:
     """PID-based single-instance lock file with stale-lock cleanup."""
 
-    def __init__(self, home: Path | None = None):
+    def __init__(self, home: Path | None = None, replace: bool = False):
         self.path = get_lock_path(home)
+        self.replace = replace
         self._acquired = False
 
     def acquire(self) -> None:
@@ -250,7 +297,10 @@ class RunnerLock:
             existing = read_json(self.path, default={})
             old_pid = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
             if old_pid and old_pid != os.getpid() and is_pid_alive(old_pid):
-                raise RuntimeError(f"Another runner instance is already running (PID {old_pid})")
+                if self.replace:
+                    terminate_pid(old_pid)
+                else:
+                    raise RuntimeError(f"Another runner instance is already running (PID {old_pid})")
         atomic_write_json(self.path, {"pid": os.getpid(), "started_at": utc_now_iso()})
         self._acquired = True
 

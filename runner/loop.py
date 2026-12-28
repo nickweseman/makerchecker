@@ -760,8 +760,8 @@ class RunnerEngine:
         self._persist(state)
         return state
 
-    def run_forever(self) -> None:
-        with RunnerLock(self.home):
+    def run_forever(self, replace: bool = False) -> None:
+        with RunnerLock(self.home, replace=replace):
             while True:
                 try:
                     self.run_once()

@@ -3,7 +3,7 @@
 Maker-Checker Agent System (`makerchecker.nickweseman.com`, repo `nickweseman/makerchecker`).
 Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
-## Status (as of 2026-12-27)
+## Status (as of 2026-12-28)
 
 - **Phase 0 spike: 7/7 PASS.**
   - `agy` CLI `1.6.4` installed at `C:\Users\nickw\AppData\Local\agy\bin\agy.exe` (added to User PATH).
@@ -37,12 +37,21 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
     - Local `127.0.0.1:8895`: `/api/health` 200, `/api/state` 200, `/api/repos` returned 41 repos (2 private, `nickweseman/lift_log` present, `nickweseman/makerchecker` excluded), `/api/quotas/refresh` refreshed Claude + active `agy` without touching inactive accounts.
     - External HTTPS: unauthenticated `GET https://makerchecker.nickweseman.com/` and `GET https://makerchecker.nickweseman.com/api/health` both returned `HTTP/1.1 302 Found` redirecting to `winter-field-b9db.cloudflareaccess.com`.
     - Windows `gh.cmd` shim fix: added `find_gh_exe()` in `runner/github_ops.py` and used `gh api -X GET user/repos -f ...` (avoiding `&` in `cmd.exe`).
-- **Phase 6 (End-to-end on Lift Log): IN PROGRESS (watch-list setup DONE; awaiting small feature issue to run the loop).**
-  - Added `nickweseman/lift_log` (`test_command: "npm test"`) to the watch list via `POST http://127.0.0.1:8895/api/watched-repos` (persisted in `C:\Users\nickw\makerchecker\config.json`).
-  - Auto-created all 4 state labels (`needs-maker`, `needs-checker`, `needs-nick`, `approved`) live on `nickweseman/lift_log`.
-  - Isolated runner clone prepared at `C:\Users\nickw\makerchecker\repos\nickweseman__lift_log`.
-  - Live `python -m runner once` polled `nickweseman/lift_log` cleanly (`status: idle`, `queue_len: 0`; 0 open issues/PRs on `lift_log`).
-  - Live quota snapshot at handoff: `claude` 100% session / 97% weekly (`ok: true`); `agy:controlman756@gmail.com` 9.72% 5h (`< 20%`, resets `2026-12-28T04:29:38Z`, `ok: false`) / 77.26% weekly. `trumpernickel2@yahoo.com` and `nick.weseman@gmail.com` were ~99.9% in Phase 0.
+  - **2026-12-28 UI & operational upgrades (verified live, 18/18 tests passing):**
+    - Redesigned dashboard UI (`dashboard/static/index.html`, `style.css`, `app.js`): dark control-plane aesthetic, 4-card KPI overview strip, top-priority In-Flight PR 3-stage pipeline stepper (`1. Maker -> 2. Checker -> 3. Merge`), visual quota progress bars with minimum-threshold markers, Swap Pair button, clickable GitHub links, filterable/searchable developer audit log terminal, and 15s auto-refresh.
+    - All dashboard timestamps formatted in Central Time (`America/Chicago`, CST/CDT auto-handled) while keeping UTC ISO-8601 in `state.json`.
+    - Note on Cloudflare tunnels: `makerchecker.nickweseman.com` points to the **`home-pc`** tunnel (`5c0c4590-dbc0-450e-a1e8-2f944e552d1b`); Nick's laptop uses the **`laptop`** tunnel (`416362f3-05e6-4540-bebe-98b289f4e569`). By Nick's choice, `makerchecker.nickweseman.com` stays on `home-pc`, and the laptop uses `http://127.0.0.1:8895` locally.
+- **Phase 6 (End-to-end on Lift Log): FIRST FULL LOOP PASSED LIVE; remaining recovery checks + `fast-lane` test optional.**
+  - **Full loop verified live (2026-12-28) on `nickweseman/lift_log#1` -> PR `#2`** (`Today screen: show "Choose a body part TEST" heading`):
+    - Maker (`claude`) opened PR `#2` (`READY`, updated `public/js/ui-today.js`, `public/sw.js`, `tests/workflow.test.mjs`, `AGENTS.md`) -> Runner flipped to `needs-checker` -> Checker (`agy:controlman756@gmail.com`) independently verified & posted `VERDICT: APPROVED` -> Runner squash-merged PR `#2` (`260e1ce`), closed `#1`, and Cloudflare Pages (`lift-log`) deployed cleanly to `https://lift.nickweseman.com` (`status: success`).
+  - **`fast-lane` (maker-only route) ready**: added `"fast-lane"` to `STATE_LABELS` in `runner/config.py` and created the `fast-lane` label live on `nickweseman/lift_log`. File an issue with both `needs-maker` and `fast-lane` to skip Checker and auto-merge if `npm test` passes.
+- **Operational setup on laptop (DONE & verified live 2026-12-28):**
+  - Created `scripts/install_tasks.ps1` (supports `-StartNow` and `-Uninstall`) and registered two **windowless** Windows Scheduled Tasks at logon (`nickw`):
+    - `MakerChecker-Dashboard`: `pythonw.exe -m dashboard --host 127.0.0.1 --port 8895 --replace` (PID tracked in `C:\Users\nickw\makerchecker\dashboard.pid`, stdio logged to `C:\Users\nickw\makerchecker\logs\dashboard.log`).
+    - `MakerChecker-Runner`: `pythonw.exe -m runner run --replace` (PID tracked in `C:\Users\nickw\makerchecker\runner.lock`, stdio logged to `C:\Users\nickw\makerchecker\logs\runner_console.log`).
+  - Added `--replace` (`terminate_pid` in `runner/config.py`) + `-MultipleInstances Parallel` so rerunning either task in Task Scheduler kills the previous PID first and starts a fresh windowless instance (verified live: old PIDs terminated, new PIDs running, zero console windows).
+  - Added `CREATE_NO_WINDOW` (`NO_WINDOW`) to all `subprocess.run`/`Popen` calls across `runner/` and `dashboard/` so background polls never flash cmd windows.
+  - Installed standalone GitHub CLI (`gh 2.108.0`) via `winget --scope user`, authenticated as `nickweseman` (`gh auth login`), and updated `find_gh_exe()` in `runner/github_ops.py` with Windows/WinGet fallback paths. Verified live: `MakerChecker-Runner` polls cleanly (`status: idle`, 0 errors) and `MakerChecker-Dashboard` `/api/repos?refresh=1` synced 42 repos.
 
 ## Phase 0 Spike Results (2026-12-27)
 
@@ -65,17 +74,17 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - `CHECKER.md`: Model-neutral Checker instructions (read-only verification, independent test run, `gh pr comment` review, exact final `VERDICT: APPROVED|DEFECTS|NEEDS-NICK` line).
 - `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `accounts.py`, `quota.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
 - `dashboard/`: Phase 4 loopback dashboard (`server.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
-- `scripts/`: PowerShell launchers (`run_dashboard.ps1`, `run_runner.ps1`).
+- `scripts/`: PowerShell launchers and Task Scheduler installer (`run_dashboard.ps1`, `run_runner.ps1`, `install_tasks.ps1`).
 - `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py` — `python -m unittest discover -s tests -v`).
 
 ## Where work picks up next
 
-1. **Start the dashboard** (if not already running after restarting the session):
-   - `.\scripts\run_dashboard.ps1` (binds `127.0.0.1:8895`, served at `https://makerchecker.nickweseman.com` behind Cloudflare Access PIN).
-2. **Finish Phase 6 (Lift Log end-to-end verification)**:
-   - `nickweseman/lift_log` is already watched, labeled, and cloned at `C:\Users\nickw\makerchecker\repos\nickweseman__lift_log`.
-   - Have Muse (or Nick) file one small `needs-maker` issue on `nickweseman/lift_log` (remember: auto-merge to `master` auto-deploys to `lift.nickweseman.com`; keep sync/export format unchanged).
-   - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks). Note: the runner will not switch `agy` accounts while the Antigravity GUI is open, so switch accounts outside the GUI or select the currently active `agy` account if it has >=20% 5h / >=15% weekly.
+1. **Both services are already running windowless on this laptop** via Windows Scheduled Tasks (`MakerChecker-Dashboard` at `http://127.0.0.1:8895` and `MakerChecker-Runner` polling every 3 minutes). Rerunning either in Task Scheduler kills the old PID and starts a fresh instance.
+2. **Test `fast-lane` (maker-only) & revert Lift Log test heading**:
+   - File an issue on `nickweseman/lift_log` with labels `needs-maker` + `fast-lane` to revert `"Choose a body part TEST"` back to `"Choose a body part"` and confirm the runner skips Checker, runs `npm test`, and auto-merges (`fast_lane_approved`).
+3. **Remaining Phase 6 guardrail drills & Phase 5 confirmation**:
+   - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks).
    - Verify **mid-round runner restart** recovery (kill runner/agent mid-round -> restart -> relaunches that round once; 2nd interruption escalates to `needs-nick`).
-   - Run the full loop to completion (`.\scripts\run_runner.ps1` or `python -m runner once` per step): Maker opens PR -> Checker independently verifies & posts `VERDICT: APPROVED` -> Runner squash-merges & deletes branch -> Cloudflare Pages deploys `lift.nickweseman.com` -> confirm Muse sends summary (**Phase 5**).
-3. **Optional operational follow-up**: install Windows Scheduled Tasks for `scripts/run_dashboard.ps1` and `scripts/run_runner.ps1` once Phase 6 passes end-to-end.
+   - Confirm **Phase 5** (Muse sends summary notifications for merged PRs / `needs-nick`).
+4. **Deploy to `home-pc` when ready for external `https://makerchecker.nickweseman.com`**:
+   - Pull `nickweseman/makerchecker` on `home-pc`, ensure standalone `gh` is installed & authenticated, and run `.\scripts\install_tasks.ps1 -StartNow`.

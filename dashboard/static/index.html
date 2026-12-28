@@ -3,48 +3,172 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Maker-Checker Dashboard</title>
-  <link rel="stylesheet" href="/static/style.css?v=1" />
+  <title>Maker-Checker · Control Plane</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css?v=2" />
 </head>
 <body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
   <header class="topbar">
-    <div class="brand">
-      <h1>Maker-Checker</h1>
-      <span class="subtitle">makerchecker.nickweseman.com</span>
-    </div>
-    <div class="status-pills">
-      <span id="runnerPill" class="pill pill-muted">Runner: loading…</span>
-      <span id="guiPill" class="pill pill-muted">GUI: …</span>
-      <span id="activeAgyPill" class="pill pill-muted">Active agy: …</span>
-      <button id="refreshAllBtn" class="btn btn-secondary" type="button">Refresh</button>
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3L4 7.5v9L12 21l8-4.5v-9L12 3z"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>Maker-Checker</h1>
+            <span class="env-badge">Control Plane</span>
+          </div>
+          <span class="subtitle">makerchecker.nickweseman.com</span>
+        </div>
+      </div>
+
+      <div class="status-pills">
+        <span id="runnerPill" class="pill pill-muted"><span class="dot"></span>Runner: loading…</span>
+        <span id="guiPill" class="pill pill-muted"><span class="dot"></span>GUI: …</span>
+        <span id="activeAgyPill" class="pill pill-muted">Active agy: …</span>
+        <button id="refreshAllBtn" class="btn btn-secondary btn-icon" type="button" title="Refresh dashboard state">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+          <span>Refresh</span>
+        </button>
+      </div>
     </div>
   </header>
 
   <main class="container">
-    <div id="banner" class="banner hidden"></div>
+    <div id="banner" class="banner hidden" role="status" aria-live="polite">
+      <span id="bannerText"></span>
+      <button id="bannerClose" class="banner-close" type="button" aria-label="Dismiss">&times;</button>
+    </div>
+
+    <!-- Operational KPI Summary Strip -->
+    <section class="kpi-grid" aria-label="System Overview">
+      <div class="kpi-card">
+        <div class="kpi-label">Runner Status</div>
+        <div id="kpiRunnerValue" class="kpi-value">—</div>
+        <div id="kpiRunnerMeta" class="kpi-meta">Waiting for state…</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Active Pipeline</div>
+        <div id="kpiActiveValue" class="kpi-value">Idle</div>
+        <div id="kpiActiveMeta" class="kpi-meta">No PR currently in flight</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Queue &amp; Parked</div>
+        <div id="kpiQueueValue" class="kpi-value">0 queued</div>
+        <div id="kpiQueueMeta" class="kpi-meta">0 parked items</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Watched Repos</div>
+        <div id="kpiReposValue" class="kpi-value">0</div>
+        <div id="kpiReposMeta" class="kpi-meta">Mode: —</div>
+      </div>
+    </section>
+
+    <!-- In-Flight & Parked (Top Operational Focus) -->
+    <section class="grid-2">
+      <div class="card card-elevated">
+        <div class="card-header">
+          <div class="card-title-group">
+            <svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/>
+              <path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/>
+            </svg>
+            <h2>In-Flight PR</h2>
+          </div>
+          <span class="pill pill-muted pill-xs">Locked per PR</span>
+        </div>
+        <div id="inFlightBox" class="empty-state">No PR currently in flight.</div>
+      </div>
+
+      <div class="card card-elevated">
+        <div class="card-header">
+          <div class="card-title-group">
+            <svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>
+            </svg>
+            <h2>Parked Items</h2>
+          </div>
+          <span class="hint">Quota waits, GUI defers, or pre-existing</span>
+        </div>
+        <div id="parkedBox" class="empty-state">No parked items.</div>
+      </div>
+    </section>
+
+    <!-- Quotas & Account Clocks -->
+    <section class="card">
+      <div class="card-header">
+        <div class="card-title-group">
+          <svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/>
+          </svg>
+          <div>
+            <h2>Quotas &amp; Account Clocks</h2>
+            <p class="card-subtitle">Inactive agy accounts show last-seen only — never switches accounts in background</p>
+          </div>
+        </div>
+        <button id="refreshQuotasBtn" class="btn btn-secondary btn-icon" type="button">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+          </svg>
+          <span>Refresh Active Quotas</span>
+        </button>
+      </div>
+      <div id="quotaGrid" class="quota-grid"></div>
+    </section>
 
     <!-- Assignment & Mode -->
     <section class="card">
       <div class="card-header">
-        <h2>Maker / Checker Assignment</h2>
-        <span class="hint">Applies to the next PR — never mid-PR</span>
+        <div class="card-title-group">
+          <svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/>
+            <polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/>
+            <line x1="4" y1="4" x2="9" y2="9"/>
+          </svg>
+          <div>
+            <h2>Maker / Checker Assignment</h2>
+            <p class="card-subtitle">Changes apply to the next PR — active in-flight PRs stay locked</p>
+          </div>
+        </div>
+        <button id="swapAgentsBtn" class="btn btn-ghost btn-sm btn-icon" type="button" title="Swap Maker and Checker">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+            <polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+          </svg>
+          <span>Swap Pair</span>
+        </button>
       </div>
 
       <div id="sameModelWarning" class="alert alert-warn hidden">
-        <strong>Same-model warning:</strong> Both Maker and Checker use <code>agy</code>. Allowed, but independence is weaker due to shared blind spots.
+        <svg class="icon alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+          <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+        </svg>
+        <div><strong>Same-model warning:</strong> Both Maker and Checker use <code>agy</code>. Allowed, but independence is weaker due to shared blind spots.</div>
       </div>
 
-      <div class="grid-3">
+      <div class="assignment-grid">
         <label class="field">
-          <span>Maker</span>
+          <span class="field-label">Maker <span class="role-chip role-maker">Builds</span></span>
           <select id="makerSelect"></select>
         </label>
         <label class="field">
-          <span>Checker</span>
+          <span class="field-label">Checker <span class="role-chip role-checker">Verifies</span></span>
           <select id="checkerSelect"></select>
         </label>
         <label class="field">
-          <span>Assignment Mode</span>
+          <span class="field-label">Assignment Mode</span>
           <select id="modeSelect">
             <option value="persistent">Persistent (stay until changed)</option>
             <option value="round_robin">Round robin (swap each PR)</option>
@@ -52,85 +176,95 @@
         </label>
       </div>
 
-      <div class="row-between mt-12">
+      <div class="assignment-footer">
         <div class="assignment-summary">
-          <div><strong>Next PR:</strong> <span id="nextAssignmentText">—</span></div>
-          <div class="muted small"><strong>Last assigned:</strong> <span id="lastAssignedText">None</span></div>
+          <div class="summary-line">
+            <span class="summary-key">Next PR</span>
+            <span id="nextAssignmentText" class="summary-val">—</span>
+          </div>
+          <div class="summary-line muted small">
+            <span class="summary-key">Last assigned</span>
+            <span id="lastAssignedText">None</span>
+          </div>
         </div>
         <button id="saveAssignmentBtn" class="btn btn-primary" type="button">Save Assignment</button>
       </div>
     </section>
 
-    <!-- Quotas & Account Clocks -->
-    <section class="card">
-      <div class="card-header">
-        <h2>Quotas &amp; Account Clocks</h2>
-        <div class="row-gap">
-          <span class="hint">Inactive agy accounts show last-seen only (no background switch)</span>
-          <button id="refreshQuotasBtn" class="btn btn-secondary" type="button">Refresh Active Quotas</button>
-        </div>
-      </div>
-      <div id="quotaGrid" class="quota-grid"></div>
-    </section>
-
-    <!-- In-Flight & Parked -->
-    <section class="grid-2">
+    <!-- Watched Repos & Global Queue -->
+    <section class="grid-2-asym">
       <div class="card">
         <div class="card-header">
-          <h2>In-Flight PR (Locked)</h2>
+          <div class="card-title-group">
+            <svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+            </svg>
+            <h2>Watched Repositories</h2>
+          </div>
+          <button id="refreshReposBtn" class="btn btn-ghost btn-sm btn-icon" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+            </svg>
+            <span>Sync GitHub</span>
+          </button>
         </div>
-        <div id="inFlightBox" class="empty">No PR currently in flight.</div>
+
+        <div class="repo-picker">
+          <input id="repoSearchInput" type="search" placeholder="Filter repos…" autocomplete="off" />
+          <select id="repoDropdown">
+            <option value="">Loading repositories…</option>
+          </select>
+          <input id="repoTestCmdInput" type="text" placeholder="Test cmd (e.g. npm test)" />
+          <button id="addRepoBtn" class="btn btn-primary" type="button">Add Repo</button>
+        </div>
+        <div id="repoAddResult" class="mt-8"></div>
+
+        <div id="watchedReposList" class="watched-list mt-12"></div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h2>Parked Items</h2>
-          <span class="hint">Quota waits, GUI defers, or pre-existing items</span>
+          <div class="card-title-group">
+            <svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
+              <line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
+            </svg>
+            <h2>Global FIFO Queue</h2>
+          </div>
+          <span class="hint">One active PR at a time</span>
         </div>
-        <div id="parkedBox" class="empty">No parked items.</div>
+        <div id="queueBox" class="empty-state">Queue is empty.</div>
       </div>
     </section>
 
-    <!-- Repo Watch List -->
-    <section class="card">
+    <!-- Audit Log Terminal -->
+    <section class="card card-terminal">
       <div class="card-header">
-        <h2>Watched Repositories</h2>
-        <div class="row-gap">
-          <button id="refreshReposBtn" class="btn btn-secondary" type="button">Refresh GitHub Repos</button>
+        <div class="card-title-group">
+          <svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>
+          </svg>
+          <div>
+            <h2>Runner Audit Log</h2>
+            <p class="card-subtitle">Central Time (America/Chicago) · live state tail</p>
+          </div>
         </div>
-      </div>
-
-      <div class="repo-picker">
-        <input id="repoSearchInput" type="search" placeholder="Filter your GitHub repos…" autocomplete="off" />
-        <select id="repoDropdown">
-          <option value="">Loading repositories…</option>
-        </select>
-        <input id="repoTestCmdInput" type="text" placeholder="Optional test cmd (e.g. npm test)" />
-        <button id="addRepoBtn" class="btn btn-primary" type="button">Add to Watch List</button>
-      </div>
-      <div id="repoAddResult" class="mt-8"></div>
-
-      <div id="watchedReposList" class="watched-list mt-12"></div>
-    </section>
-
-    <!-- Global Queue -->
-    <section class="card">
-      <div class="card-header">
-        <h2>Global FIFO Queue</h2>
-        <span class="hint">One active PR at a time across watched repos</span>
-      </div>
-      <div id="queueBox" class="empty">Queue is empty.</div>
-    </section>
-
-    <!-- Audit Log Tail -->
-    <section class="card">
-      <div class="card-header">
-        <h2>Recent Runner Log</h2>
+        <div class="log-controls">
+          <div id="logFilterBar" class="segmented" role="tablist" aria-label="Filter log events">
+            <button type="button" class="seg-btn active" data-log-filter="all">All</button>
+            <button type="button" class="seg-btn" data-log-filter="maker">Maker</button>
+            <button type="button" class="seg-btn" data-log-filter="checker">Checker</button>
+            <button type="button" class="seg-btn" data-log-filter="flow">Handoff / Merge</button>
+            <button type="button" class="seg-btn" data-log-filter="quota">Quota / Alerts</button>
+          </div>
+          <input id="logSearchInput" class="log-search" type="search" placeholder="Filter log…" autocomplete="off" />
+          <span id="logCount" class="pill pill-muted pill-xs">0</span>
+        </div>
       </div>
       <div id="logBox" class="log-box">No log entries yet.</div>
     </section>
   </main>
 
-  <script src="/static/app.js?v=1"></script>
+  <script src="/static/app.js?v=2"></script>
 </body>
 </html>

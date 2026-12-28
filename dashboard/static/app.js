@@ -1,14 +1,22 @@
 (() => {
   let currentState = null;
   let allRepos = [];
+  let activeLogFilter = "all";
+  let bannerTimer = null;
 
   const $ = (id) => document.getElementById(id);
 
   function showBanner(msg, kind = "ok") {
     const el = $("banner");
-    el.textContent = msg;
+    const text = $("bannerText");
+    if (text) text.textContent = msg;
+    else el.textContent = msg;
     el.className = `banner banner-${kind}`;
     el.classList.remove("hidden");
+    if (bannerTimer) clearTimeout(bannerTimer);
+    if (kind === "ok") {
+      bannerTimer = setTimeout(() => el.classList.add("hidden"), 6000);
+    }
   }
 
   function clearBanner() {
@@ -49,9 +57,68 @@
       .replace(/"/g, "&quot;");
   }
 
+  const ctFormatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Chicago",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+    timeZoneName: "short",
+  });
+
+  const ctShortFormatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Chicago",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+    timeZoneName: "short",
+  });
+
+  function formatCentralTime(val, short = false) {
+    if (!val) return "";
+    const s = String(val);
+    if (!/^\d{4}-\d{2}-\d{2}T/.test(s)) return s;
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return s;
+    return (short ? ctShortFormatter : ctFormatter).format(d);
+  }
+
+  function formatElapsed(iso) {
+    if (!iso) return "";
+    const ms = Date.now() - new Date(iso).getTime();
+    if (Number.isNaN(ms) || ms < 0) return "";
+    const sec = Math.floor(ms / 1000);
+    if (sec < 60) return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    const remSec = sec % 60;
+    if (min < 60) return `${min}m ${remSec}s`;
+    const hr = Math.floor(min / 60);
+    return `${hr}h ${min % 60}m`;
+  }
+
   function agentLabel(id) {
     if (!currentState || !currentState.accounts || !currentState.accounts[id]) return id || "—";
     return currentState.accounts[id].label;
+  }
+
+  function ghIssueUrl(repo, num, isPr = false) {
+    return `https://github.com/${repo}/${isPr ? "pull" : "issues"}/${num}`;
+  }
+
+  function classifyLogEvent(ev) {
+    const e = String(ev || "").toLowerCase();
+    if (e.includes("err") || e.includes("fail") || e.includes("crash") || e.includes("escalat")) return { group: "quota", cls: "ev-err" };
+    if (e.includes("park") || e.includes("warn") || e.includes("defer") || e.includes("conflict")) return { group: "quota", cls: "ev-warn" };
+    if (e.includes("quota")) return { group: "quota", cls: "ev-quota" };
+    if (e.includes("maker")) return { group: "maker", cls: "ev-maker" };
+    if (e.includes("checker")) return { group: "checker", cls: "ev-checker" };
+    if (e.includes("handoff") || e.includes("merge") || e.includes("approv")) return { group: "flow", cls: "ev-flow" };
+    return { group: "flow", cls: "ev-quota" };
   }
 
   function updateSameModelWarning() {
@@ -62,16 +129,56 @@
     $("saveAssignmentBtn").disabled = m === c;
   }
 
+  function renderLogs() {
+    if (!currentState) return;
+    const allLogs = (currentState.log_tail || []).slice().reverse();
+    const search = ($("logSearchInput")?.value || "").trim().toLowerCase();
+
+    const filtered = allLogs.filter((l) => {
+      const { group } = classifyLogEvent(l.event);
+      if (activeLogFilter !== "all" && group !== activeLogFilter) return false;
+      if (search) {
+        const hay = `${l.event || ""} ${l.message || ""} ${formatCentralTime(l.ts || "")}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    if ($("logCount")) {
+      $("logCount").textContent = `${filtered.length}${filtered.length !== allLogs.length ? ` / ${allLogs.length}` : ""}`;
+    }
+
+    if (filtered.length === 0) {
+      $("logBox").innerHTML = `<div class="muted" style="padding:12px 6px;">${allLogs.length ? "No log entries match this filter." : "No log entries yet."}</div>`;
+      return;
+    }
+
+    $("logBox").innerHTML = filtered
+      .map((l) => {
+        const { cls } = classifyLogEvent(l.event);
+        return `
+          <div class="log-line">
+            <span class="log-ts">${escapeHtml(formatCentralTime(l.ts || ""))}</span>
+            <span class="log-ev ${cls}">${escapeHtml(l.event || "event")}</span>
+            <span class="log-msg">${escapeHtml(l.message || "")}</span>
+          </div>`;
+      })
+      .join("");
+  }
+
   function renderState(st) {
     currentState = st;
 
     // Topbar pills
-    const runnerStatus = (st.runner && st.runner.status) || "unknown";
+    const runner = st.runner || {};
+    const runnerStatus = runner.status || "unknown";
     const runnerPill = $("runnerPill");
-    runnerPill.textContent = `Runner: ${runnerStatus}`;
+    runnerPill.innerHTML = `<span class="dot"></span>Runner: ${escapeHtml(runnerStatus)}`;
     runnerPill.className =
       "pill " +
-      (runnerStatus === "running" || runnerStatus === "idle"
+      (runnerStatus === "running"
+        ? "pill-running"
+        : runnerStatus === "idle"
         ? "pill-ok"
         : runnerStatus === "paused_gui"
         ? "pill-warn"
@@ -79,12 +186,40 @@
 
     const gui = st.antigravity_gui || {};
     const guiPill = $("guiPill");
-    guiPill.textContent = gui.running ? `GUI: active (${gui.process_count} proc)` : "GUI: closed";
+    guiPill.innerHTML = `<span class="dot"></span>${gui.running ? `GUI: active (${gui.process_count})` : "GUI: closed"}`;
     guiPill.className = "pill " + (gui.running ? "pill-warn" : "pill-ok");
 
     const activePill = $("activeAgyPill");
-    activePill.textContent = `Active agy: ${st.active_agy_account || "none"}`;
+    activePill.textContent = `agy: ${st.active_agy_account || "none"}`;
     activePill.className = "pill pill-muted";
+
+    // KPI Summary Strip
+    const watched = st.config.watched_repos || [];
+    const qItems = st.queue || [];
+    const parkedEntries = Object.entries(st.parked || {});
+
+    $("kpiRunnerValue").textContent = runnerStatus.charAt(0).toUpperCase() + runnerStatus.slice(1).replace(/_/g, " ");
+    $("kpiRunnerMeta").textContent = runner.last_poll_at
+      ? `Last poll: ${formatCentralTime(runner.last_poll_at, true)}`
+      : "No poll recorded yet";
+
+    if (st.in_flight) {
+      const f = st.in_flight;
+      const num = f.pr_number || f.issue_number;
+      $("kpiActiveValue").textContent = `${f.repo.split("/").pop()}#${num}`;
+      $("kpiActiveMeta").textContent = `${f.role} · round ${f.round}${f.started_at ? ` · ${formatElapsed(f.started_at)}` : ""}`;
+    } else {
+      $("kpiActiveValue").textContent = "Idle";
+      $("kpiActiveMeta").textContent = "No PR currently in flight";
+    }
+
+    $("kpiQueueValue").textContent = `${qItems.length} queued`;
+    $("kpiQueueMeta").textContent = parkedEntries.length
+      ? `${parkedEntries.length} parked — attention available`
+      : "0 parked items";
+
+    $("kpiReposValue").textContent = `${watched.length} ${watched.length === 1 ? "repo" : "repos"}`;
+    $("kpiReposMeta").textContent = `Mode: ${st.config.mode === "round_robin" ? "Round robin" : "Persistent"}`;
 
     // Selectors
     const agents = st.valid_agents || [];
@@ -100,7 +235,7 @@
 
     // Next / Last assignment
     const next = st.next_assignment || {};
-    $("nextAssignmentText").textContent = `Maker: ${agentLabel(next.maker)}  |  Checker: ${agentLabel(next.checker)}`;
+    $("nextAssignmentText").textContent = `Maker: ${agentLabel(next.maker)}  →  Checker: ${agentLabel(next.checker)}`;
     if (st.last_assigned) {
       $("lastAssignedText").textContent = `${st.last_assigned.item || ""} — Maker: ${agentLabel(st.last_assigned.maker)}, Checker: ${agentLabel(st.last_assigned.checker)}`;
     } else {
@@ -114,26 +249,57 @@
         const meta = st.accounts[id] || {};
         const q = st.quotas ? st.quotas[id] : null;
         const isActive = id === "claude" || id === activeAgyId;
-        let body = `<div class="muted small">${isActive ? "Not checked yet — click Refresh Active Quotas." : "Inactive account — last-seen unavailable."}</div>`;
+        let body = `<div class="muted small">${
+          isActive
+            ? "Not checked yet — click Refresh Active Quotas."
+            : "Inactive account — no cached snapshot yet."
+        }</div>`;
         if (q) {
           if (q.error) {
             body = `<div class="quota-low small">${escapeHtml(q.error)}</div>`;
           } else if (q.windows && q.windows.length) {
-            body =
-              q.windows
-                .map(
-                  (w) =>
-                    `<div class="quota-window"><span>${escapeHtml(w.name)} (min ${w.threshold_pct}%)</span><span class="${w.ok ? "quota-ok" : "quota-low"}">${w.remaining_pct}%</span></div>`
-                )
-                .join("") +
-              `<div class="muted small">Checked: ${escapeHtml(q.checked_at || "")}</div>`;
+            const windowsHtml = q.windows
+              .map((w) => {
+                const pct = Math.max(0, Math.min(100, Number(w.remaining_pct) || 0));
+                const thresh = Math.max(0, Math.min(100, Number(w.threshold_pct) || 0));
+                const isLow = !w.ok;
+                const isMid = w.ok && pct < thresh + 15;
+                const textCls = isLow ? "quota-low" : isMid ? "quota-mid" : "quota-ok";
+                const fillCls = isLow ? "fill-low" : isMid ? "fill-mid" : "fill-ok";
+                const resetStr = w.reset_time ? `Resets ${formatCentralTime(w.reset_time, true)}` : `Min ${thresh}%`;
+                return `
+                  <div class="quota-window-block">
+                    <div class="quota-window-head">
+                      <span class="quota-window-label">${escapeHtml(w.name)}</span>
+                      <span class="quota-pct ${textCls}">${pct.toFixed(pct % 1 === 0 ? 0 : 1)}%</span>
+                    </div>
+                    <div class="progress-track" title="Minimum threshold: ${thresh}%">
+                      <div class="progress-fill ${fillCls}" style="width:${pct}%"></div>
+                      <div class="progress-threshold" style="left:${thresh}%"></div>
+                    </div>
+                    <div class="quota-foot">
+                      <span>${escapeHtml(resetStr)}</span>
+                      <span>min ${thresh}%</span>
+                    </div>
+                  </div>`;
+              })
+              .join("");
+            body = `
+              <div class="quota-windows">${windowsHtml}</div>
+              <div class="quota-foot" style="padding-top:4px;border-top:1px solid var(--border);">
+                <span>Checked ${escapeHtml(formatCentralTime(q.checked_at || "", true))}</span>
+              </div>`;
           }
         }
         return `
           <div class="quota-card ${isActive ? "active-card" : ""}">
             <div class="quota-title">
-              <span>${escapeHtml(meta.label || id)}</span>
-              ${isActive ? `<span class="pill pill-ok">Active</span>` : `<span class="pill pill-muted">Cached</span>`}
+              <span class="quota-name" title="${escapeHtml(meta.label || id)}">${escapeHtml(meta.label || id)}</span>
+              ${
+                isActive
+                  ? `<span class="pill pill-ok pill-xs"><span class="dot"></span>Active</span>`
+                  : `<span class="pill pill-muted pill-xs">Cached</span>`
+              }
             </div>
             <div class="clock-note ${meta.severity === "warn" ? "warn" : ""}">${escapeHtml(meta.clock_note || "")}</div>
             ${body}
@@ -145,26 +311,53 @@
     if (st.in_flight) {
       const f = st.in_flight;
       const locked = f.locked_assignment || {};
+      const num = f.pr_number || f.issue_number;
+      const isPr = Boolean(f.pr_number);
+      const url = ghIssueUrl(f.repo, num, isPr);
+      const role = String(f.role || "").toLowerCase();
+      const makerStepCls = role === "maker" ? "active" : "done";
+      const checkerStepCls = role === "checker" ? "active" : role === "merge" ? "done" : "";
+      const mergeStepCls = role === "merge" ? "active" : "";
+      const elapsed = formatElapsed(f.started_at);
+
       $("inFlightBox").className = "";
       $("inFlightBox").innerHTML = `
-        <div class="watched-item">
-          <div>
-            <strong>${escapeHtml(f.repo)}#${escapeHtml(f.pr_number || f.issue_number)}</strong>
-            <span class="pill pill-ok">${escapeHtml(f.role)} (round ${escapeHtml(f.round)})</span>
-            <div class="small muted">Branch: <code>${escapeHtml(f.branch || "")}</code> · PID: ${escapeHtml(f.pid || "—")}</div>
-            <div class="small">Locked: Maker ${escapeHtml(agentLabel(locked.maker))} / Checker ${escapeHtml(agentLabel(locked.checker))}</div>
+        <div class="inflight-card">
+          <div class="inflight-top">
+            <div>
+              <div class="inflight-title">
+                <a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(f.repo)}#${escapeHtml(num)}</a>
+              </div>
+              <div class="small muted">Started ${escapeHtml(formatCentralTime(f.started_at || "", true))}${elapsed ? ` (${elapsed} elapsed)` : ""}</div>
+            </div>
+            <span class="pill pill-running"><span class="dot"></span>${escapeHtml(f.role)} · round ${escapeHtml(f.round)}</span>
+          </div>
+
+          <div class="stepper" aria-label="Pipeline stage">
+            <div class="step ${makerStepCls}"><span class="step-dot"></span>1. Maker</div>
+            <div class="step ${checkerStepCls}"><span class="step-dot"></span>2. Checker</div>
+            <div class="step ${mergeStepCls}"><span class="step-dot"></span>3. Merge</div>
+          </div>
+
+          <div class="inflight-meta">
+            <span>Branch: <code>${escapeHtml(f.branch || "—")}</code></span>
+            <span>PID: <code>${escapeHtml(f.pid || "—")}</code></span>
+          </div>
+
+          <div class="locked-pair">
+            <span class="pill pill-accent pill-xs">Maker: ${escapeHtml(agentLabel(locked.maker))}</span>
+            <span class="pill pill-purple pill-xs">Checker: ${escapeHtml(agentLabel(locked.checker))}</span>
           </div>
         </div>`;
     } else {
-      $("inFlightBox").className = "empty";
-      $("inFlightBox").textContent = "No PR currently in flight.";
+      $("inFlightBox").className = "empty-state";
+      $("inFlightBox").textContent = "No PR currently in flight — runner is standing by.";
     }
 
     // Parked items
-    const parkedEntries = Object.entries(st.parked || {});
     if (parkedEntries.length === 0) {
-      $("parkedBox").className = "empty";
-      $("parkedBox").textContent = "No parked items.";
+      $("parkedBox").className = "empty-state";
+      $("parkedBox").textContent = "No parked items — all clear.";
     } else {
       $("parkedBox").className = "watched-list";
       $("parkedBox").innerHTML = parkedEntries
@@ -179,9 +372,12 @@
           return `
             <div class="parked-item">
               <div>
-                <strong>${escapeHtml(key)}</strong> <span class="pill pill-warn">${escapeHtml(p.kind || "parked")}</span>
-                <div class="small muted">${escapeHtml(p.reason || "")}</div>
-                ${p.reset_time ? `<div class="small muted">Resets: ${escapeHtml(p.reset_time)}</div>` : ""}
+                <div class="row-gap">
+                  <strong>${escapeHtml(key)}</strong>
+                  <span class="pill pill-warn pill-xs">${escapeHtml(p.kind || "parked")}</span>
+                </div>
+                <div class="small muted mt-8">${escapeHtml(p.reason || "")}</div>
+                ${p.reset_time ? `<div class="small muted">Resets: ${escapeHtml(formatCentralTime(p.reset_time, true))}</div>` : ""}
               </div>
               <div>${actionBtn}</div>
             </div>`;
@@ -190,22 +386,23 @@
     }
 
     // Watched repos
-    const watched = st.config.watched_repos || [];
     if (watched.length === 0) {
-      $("watchedReposList").innerHTML = `<div class="empty">No watched repositories yet. Select one above to add it.</div>`;
+      $("watchedReposList").innerHTML = `<div class="empty-state">No watched repositories yet. Select one above to start monitoring.</div>`;
     } else {
       $("watchedReposList").innerHTML = watched
         .map((w) => {
           const warn =
             w.missing_contracts && w.missing_contracts.length
-              ? `<div class="small" style="color:#fcd34d">Missing contract files: ${escapeHtml(w.missing_contracts.join(", "))} (issue criteria still drive the loop)</div>`
+              ? `<div class="small" style="color:#fcd34d;margin-top:4px;">Missing: ${escapeHtml(w.missing_contracts.join(", "))} (issue criteria still drive the loop)</div>`
               : "";
           return `
             <div class="watched-item">
               <div>
-                <strong>${escapeHtml(w.repo)}</strong>
-                ${w.test_command ? `<span class="pill pill-muted">${escapeHtml(w.test_command)}</span>` : ""}
-                <div class="small muted">Added: ${escapeHtml(w.added_at || "—")}</div>
+                <div class="row-gap">
+                  <a class="gh-link" href="https://github.com/${escapeHtml(w.repo)}" target="_blank" rel="noopener noreferrer">${escapeHtml(w.repo)}</a>
+                  ${w.test_command ? `<span class="pill pill-muted pill-xs mono">${escapeHtml(w.test_command)}</span>` : ""}
+                </div>
+                <div class="small muted">Added ${escapeHtml(formatCentralTime(w.added_at || "", true) || "—")}</div>
                 ${warn}
               </div>
               <button class="btn btn-danger btn-sm" data-remove-repo="${escapeHtml(w.repo)}">Remove</button>
@@ -215,41 +412,45 @@
     }
 
     // Queue
-    const qItems = st.queue || [];
     if (qItems.length === 0) {
-      $("queueBox").className = "empty";
-      $("queueBox").textContent = "Queue is empty.";
+      $("queueBox").className = "empty-state";
+      $("queueBox").textContent = "Queue is empty — no labeled issues or PRs waiting.";
     } else {
       $("queueBox").className = "watched-list";
       $("queueBox").innerHTML = qItems
-        .map(
-          (q) => `
-          <div class="queue-item">
-            <div>
-              <strong>${escapeHtml(q.repo)}#${escapeHtml(q.number)}</strong> — ${escapeHtml(q.title)}
-              <div class="small muted">${escapeHtml(q.kind)} · labeled ${escapeHtml(q.labeled_at || "")}</div>
-            </div>
-            <div class="row-gap">
-              ${q.fast_lane ? `<span class="pill pill-warn">fast-lane</span>` : ""}
-              <span class="pill pill-ok">${escapeHtml(q.action_label)}</span>
-            </div>
-          </div>`
-        )
+        .map((q, idx) => {
+          const isPr = q.kind === "pr";
+          const url = ghIssueUrl(q.repo, q.number, isPr);
+          const labelCls =
+            q.action_label === "needs-maker"
+              ? "pill-accent"
+              : q.action_label === "needs-checker"
+              ? "pill-purple"
+              : "pill-ok";
+          return `
+            <div class="queue-item">
+              <div class="queue-left">
+                <span class="queue-pos">${idx + 1}</span>
+                <div>
+                  <div>
+                    <a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(q.repo)}#${escapeHtml(q.number)}</a>
+                    <span class="muted"> · </span>
+                    <span>${escapeHtml(q.title)}</span>
+                  </div>
+                  <div class="small muted">${escapeHtml(q.kind)} · labeled ${escapeHtml(formatCentralTime(q.labeled_at || "", true))}</div>
+                </div>
+              </div>
+              <div class="row-gap">
+                ${q.fast_lane ? `<span class="pill pill-warn pill-xs">fast-lane</span>` : ""}
+                <span class="pill ${labelCls} pill-xs">${escapeHtml(q.action_label)}</span>
+              </div>
+            </div>`;
+        })
         .join("");
     }
 
-    // Log tail
-    const logs = (st.log_tail || []).slice().reverse();
-    if (logs.length === 0) {
-      $("logBox").textContent = "No log entries yet.";
-    } else {
-      $("logBox").innerHTML = logs
-        .map(
-          (l) =>
-            `<div class="log-line"><span class="log-ts">${escapeHtml(l.ts || "")}</span><span class="log-ev">[${escapeHtml(l.event || "")}]</span>${escapeHtml(l.message || "")}</div>`
-        )
-        .join("");
-    }
+    // Audit Log
+    renderLogs();
   }
 
   function renderRepoDropdown() {
@@ -289,9 +490,28 @@
   }
 
   // Event listeners
+  $("bannerClose")?.addEventListener("click", clearBanner);
   $("makerSelect").addEventListener("change", updateSameModelWarning);
   $("checkerSelect").addEventListener("change", updateSameModelWarning);
   $("repoSearchInput").addEventListener("input", renderRepoDropdown);
+
+  $("swapAgentsBtn")?.addEventListener("click", () => {
+    const m = $("makerSelect").value;
+    const c = $("checkerSelect").value;
+    $("makerSelect").value = c;
+    $("checkerSelect").value = m;
+    updateSameModelWarning();
+  });
+
+  $("logFilterBar")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-log-filter]");
+    if (!btn) return;
+    activeLogFilter = btn.getAttribute("data-log-filter");
+    $("logFilterBar").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    renderLogs();
+  });
+
+  $("logSearchInput")?.addEventListener("input", renderLogs);
 
   $("saveAssignmentBtn").addEventListener("click", async () => {
     clearBanner();
@@ -314,8 +534,9 @@
   $("refreshQuotasBtn").addEventListener("click", async () => {
     clearBanner();
     const btn = $("refreshQuotasBtn");
+    const icon = btn.querySelector(".icon");
     btn.disabled = true;
-    btn.textContent = "Refreshing…";
+    if (icon) icon.classList.add("spin");
     try {
       const st = await apiFetch("/api/quotas/refresh", { method: "POST", body: "{}" });
       renderState(st);
@@ -324,16 +545,23 @@
       showBanner(err.message, "err");
     } finally {
       btn.disabled = false;
-      btn.textContent = "Refresh Active Quotas";
+      if (icon) icon.classList.remove("spin");
     }
   });
 
   $("refreshReposBtn").addEventListener("click", async () => {
+    const btn = $("refreshReposBtn");
+    const icon = btn.querySelector(".icon");
+    btn.disabled = true;
+    if (icon) icon.classList.add("spin");
     try {
       await loadRepos(true);
-      showBanner("Refreshed GitHub repository list.", "ok");
+      showBanner("Synced GitHub repository list.", "ok");
     } catch (err) {
       showBanner(err.message, "err");
+    } finally {
+      btn.disabled = false;
+      if (icon) icon.classList.remove("spin");
     }
   });
 
@@ -367,7 +595,7 @@
       showBanner(err.message, "err");
     } finally {
       btn.disabled = false;
-      btn.textContent = "Add to Watch List";
+      btn.textContent = "Add Repo";
     }
   });
 
@@ -420,15 +648,20 @@
 
   $("refreshAllBtn").addEventListener("click", async () => {
     clearBanner();
+    const btn = $("refreshAllBtn");
+    const icon = btn.querySelector(".icon");
+    if (icon) icon.classList.add("spin");
     try {
       await loadState();
     } catch (err) {
       showBanner(err.message, "err");
+    } finally {
+      if (icon) icon.classList.remove("spin");
     }
   });
 
-  // Initial load + 30s state refresh (reads state.json only; no background quota refresh)
+  // Initial load + 15s state refresh (reads state.json only; no background quota refresh)
   loadState().catch((e) => showBanner(e.message, "err"));
   loadRepos(false).catch(() => {});
-  setInterval(() => loadState().catch(() => {}), 30000);
+  setInterval(() => loadState().catch(() => {}), 15000);
 })();

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .config import get_repo_root, is_agy_agent
+from .config import NO_WINDOW, get_repo_root, is_agy_agent
 from .quota import clean_claude_env, find_agy_exe, find_claude_exe
 
 _VERDICT_RE = re.compile(r"^VERDICT:\s*(APPROVED|DEFECTS|NEEDS-NICK)$")
@@ -198,6 +198,7 @@ def run_agent_cli(
         encoding="utf-8",
         errors="replace",
         env=env,
+        creationflags=NO_WINDOW,
     )
     if on_pid is not None:
         on_pid(proc.pid)

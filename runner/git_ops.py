@@ -6,7 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from .config import get_repos_dir
+from .config import NO_WINDOW, get_repos_dir
 from .github_ops import find_gh_exe
 
 
@@ -27,6 +27,7 @@ def _git(args: list[str], cwd: Path, timeout: int = 120) -> str:
         errors="replace",
         timeout=timeout,
         stdin=subprocess.DEVNULL,
+        creationflags=NO_WINDOW,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
@@ -47,6 +48,7 @@ def ensure_clone(repo: str, role: str = "maker", home: Path | None = None) -> Pa
         errors="replace",
         timeout=180,
         stdin=subprocess.DEVNULL,
+        creationflags=NO_WINDOW,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"gh repo clone {repo} failed: {(proc.stderr or proc.stdout).strip()}")
@@ -137,6 +139,7 @@ def run_test_command(cwd: Path, command: str, timeout: int = 300) -> tuple[bool,
         errors="replace",
         timeout=timeout,
         stdin=subprocess.DEVNULL,
+        creationflags=NO_WINDOW,
     )
     output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
     return (proc.returncode == 0), output
