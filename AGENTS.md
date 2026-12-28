@@ -37,6 +37,12 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
     - Local `127.0.0.1:8895`: `/api/health` 200, `/api/state` 200, `/api/repos` returned 41 repos (2 private, `nickweseman/lift_log` present, `nickweseman/makerchecker` excluded), `/api/quotas/refresh` refreshed Claude + active `agy` without touching inactive accounts.
     - External HTTPS: unauthenticated `GET https://makerchecker.nickweseman.com/` and `GET https://makerchecker.nickweseman.com/api/health` both returned `HTTP/1.1 302 Found` redirecting to `winter-field-b9db.cloudflareaccess.com`.
     - Windows `gh.cmd` shim fix: added `find_gh_exe()` in `runner/github_ops.py` and used `gh api -X GET user/repos -f ...` (avoiding `&` in `cmd.exe`).
+- **Phase 6 (End-to-end on Lift Log): IN PROGRESS (watch-list setup DONE; awaiting small feature issue to run the loop).**
+  - Added `nickweseman/lift_log` (`test_command: "npm test"`) to the watch list via `POST http://127.0.0.1:8895/api/watched-repos` (persisted in `C:\Users\nickw\makerchecker\config.json`).
+  - Auto-created all 4 state labels (`needs-maker`, `needs-checker`, `needs-nick`, `approved`) live on `nickweseman/lift_log`.
+  - Isolated runner clone prepared at `C:\Users\nickw\makerchecker\repos\nickweseman__lift_log`.
+  - Live `python -m runner once` polled `nickweseman/lift_log` cleanly (`status: idle`, `queue_len: 0`; 0 open issues/PRs on `lift_log`).
+  - Live quota snapshot at handoff: `claude` 100% session / 97% weekly (`ok: true`); `agy:controlman756@gmail.com` 9.72% 5h (`< 20%`, resets `2026-12-28T04:29:38Z`, `ok: false`) / 77.26% weekly. `trumpernickel2@yahoo.com` and `nick.weseman@gmail.com` were ~99.9% in Phase 0.
 
 ## Phase 0 Spike Results (2026-12-27)
 
@@ -64,5 +70,12 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Where work picks up next
 
-1. **Phase 5**: Muse scheduled poll (every 30 min) for newly merged PRs and `needs-nick` items across watched repos (configured in Muse; silent when nothing to report).
-2. **Phase 6**: Add `nickweseman/lift_log` to the watch list via `https://makerchecker.nickweseman.com`, start the runner (`scripts/run_runner.ps1`), and run one small feature end-to-end (plus forced quota-park and mid-round restart recovery tests).
+1. **Start the dashboard** (if not already running after restarting the session):
+   - `.\scripts\run_dashboard.ps1` (binds `127.0.0.1:8895`, served at `https://makerchecker.nickweseman.com` behind Cloudflare Access PIN).
+2. **Finish Phase 6 (Lift Log end-to-end verification)**:
+   - `nickweseman/lift_log` is already watched, labeled, and cloned at `C:\Users\nickw\makerchecker\repos\nickweseman__lift_log`.
+   - Have Muse (or Nick) file one small `needs-maker` issue on `nickweseman/lift_log` (remember: auto-merge to `master` auto-deploys to `lift.nickweseman.com`; keep sync/export format unchanged).
+   - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks). Note: the runner will not switch `agy` accounts while the Antigravity GUI is open, so switch accounts outside the GUI or select the currently active `agy` account if it has >=20% 5h / >=15% weekly.
+   - Verify **mid-round runner restart** recovery (kill runner/agent mid-round -> restart -> relaunches that round once; 2nd interruption escalates to `needs-nick`).
+   - Run the full loop to completion (`.\scripts\run_runner.ps1` or `python -m runner once` per step): Maker opens PR -> Checker independently verifies & posts `VERDICT: APPROVED` -> Runner squash-merges & deletes branch -> Cloudflare Pages deploys `lift.nickweseman.com` -> confirm Muse sends summary (**Phase 5**).
+3. **Optional operational follow-up**: install Windows Scheduled Tasks for `scripts/run_dashboard.ps1` and `scripts/run_runner.ps1` once Phase 6 passes end-to-end.
