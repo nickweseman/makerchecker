@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Maker-Checker Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css?v=1" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Maker-Checker</h1>
+      <span class="subtitle">makerchecker.nickweseman.com</span>
+    </div>
+    <div class="status-pills">
+      <span id="runnerPill" class="pill pill-muted">Runner: loading…</span>
+      <span id="guiPill" class="pill pill-muted">GUI: …</span>
+      <span id="activeAgyPill" class="pill pill-muted">Active agy: …</span>
+      <button id="refreshAllBtn" class="btn btn-secondary" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="banner" class="banner hidden"></div>
+
+    <!-- Assignment & Mode -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Maker / Checker Assignment</h2>
+        <span class="hint">Applies to the next PR — never mid-PR</span>
+      </div>
+
+      <div id="sameModelWarning" class="alert alert-warn hidden">
+        <strong>Same-model warning:</strong> Both Maker and Checker use <code>agy</code>. Allowed, but independence is weaker due to shared blind spots.
+      </div>
+
+      <div class="grid-3">
+        <label class="field">
+          <span>Maker</span>
+          <select id="makerSelect"></select>
+        </label>
+        <label class="field">
+          <span>Checker</span>
+          <select id="checkerSelect"></select>
+        </label>
+        <label class="field">
+          <span>Assignment Mode</span>
+          <select id="modeSelect">
+            <option value="persistent">Persistent (stay until changed)</option>
+            <option value="round_robin">Round robin (swap each PR)</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="row-between mt-12">
+        <div class="assignment-summary">
+          <div><strong>Next PR:</strong> <span id="nextAssignmentText">—</span></div>
+          <div class="muted small"><strong>Last assigned:</strong> <span id="lastAssignedText">None</span></div>
+        </div>
+        <button id="saveAssignmentBtn" class="btn btn-primary" type="button">Save Assignment</button>
+      </div>
+    </section>
+
+    <!-- Quotas & Account Clocks -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Quotas &amp; Account Clocks</h2>
+        <div class="row-gap">
+          <span class="hint">Inactive agy accounts show last-seen only (no background switch)</span>
+          <button id="refreshQuotasBtn" class="btn btn-secondary" type="button">Refresh Active Quotas</button>
+        </div>
+      </div>
+      <div id="quotaGrid" class="quota-grid"></div>
+    </section>
+
+    <!-- In-Flight & Parked -->
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-header">
+          <h2>In-Flight PR (Locked)</h2>
+        </div>
+        <div id="inFlightBox" class="empty">No PR currently in flight.</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Parked Items</h2>
+          <span class="hint">Quota waits, GUI defers, or pre-existing items</span>
+        </div>
+        <div id="parkedBox" class="empty">No parked items.</div>
+      </div>
+    </section>
+
+    <!-- Repo Watch List -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Watched Repositories</h2>
+        <div class="row-gap">
+          <button id="refreshReposBtn" class="btn btn-secondary" type="button">Refresh GitHub Repos</button>
+        </div>
+      </div>
+
+      <div class="repo-picker">
+        <input id="repoSearchInput" type="search" placeholder="Filter your GitHub repos…" autocomplete="off" />
+        <select id="repoDropdown">
+          <option value="">Loading repositories…</option>
+        </select>
+        <input id="repoTestCmdInput" type="text" placeholder="Optional test cmd (e.g. npm test)" />
+        <button id="addRepoBtn" class="btn btn-primary" type="button">Add to Watch List</button>
+      </div>
+      <div id="repoAddResult" class="mt-8"></div>
+
+      <div id="watchedReposList" class="watched-list mt-12"></div>
+    </section>
+
+    <!-- Global Queue -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Global FIFO Queue</h2>
+        <span class="hint">One active PR at a time across watched repos</span>
+      </div>
+      <div id="queueBox" class="empty">Queue is empty.</div>
+    </section>
+
+    <!-- Audit Log Tail -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Recent Runner Log</h2>
+      </div>
+      <div id="logBox" class="log-box">No log entries yet.</div>
+    </section>
+  </main>
+
+  <script src="/static/app.js?v=1"></script>
+</body>
+</html>

@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from dataclasses import dataclass
 from typing import Any
 
 from .config import STATE_LABELS
+
+
+def find_gh_exe() -> str:
+    """Resolve gh executable (handles Windows .cmd shims that bare 'gh' misses in subprocess)."""
+    for name in ("gh", "gh.exe", "gh.cmd"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return "gh"
 
 
 @dataclass
@@ -29,7 +39,7 @@ class GitHubClient:
 
     def _run(self, args: list[str], timeout: int = 30) -> str:
         proc = subprocess.run(
-            ["gh", *args],
+            [find_gh_exe(), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",

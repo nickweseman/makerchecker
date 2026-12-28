@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from .config import get_repos_dir
+from .github_ops import find_gh_exe
 
 
 def repo_clone_dir(repo: str, role: str = "maker", home: Path | None = None) -> Path:
@@ -39,7 +40,7 @@ def ensure_clone(repo: str, role: str = "maker", home: Path | None = None) -> Pa
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        ["gh", "repo", "clone", repo, str(target)],
+        [find_gh_exe(), "repo", "clone", repo, str(target)],
         capture_output=True,
         text=True,
         encoding="utf-8",

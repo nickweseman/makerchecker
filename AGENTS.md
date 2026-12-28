@@ -27,6 +27,16 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
   - CLI commands: `python -m runner init-config`, `python -m runner status [--check-quota]`, `python -m runner ensure-labels <owner/repo>`, `python -m runner once`, `python -m runner run`.
   - Unit tests (`python -m unittest discover -s tests -v`): **14/14 passing** (config validation, `persistent`/`round_robin` persistence, agy/Claude quota thresholds, `ANTHROPIC_API_KEY` stripping, verdict/maker-status parsers, pre-existing item guard, quota parking + dashboard `reassign_requests`, 3-round defect cap, unparseable-verdict single retry, read-only checker discard+flag, crash recovery relaunch-once-then-escalate, merge gate squash-merge + conflict-to-maker routing).
   - Verified live on this PC: `init-config`, `status --check-quota` (live `CredReadW` active account `controlman756@gmail.com`, GUI process/window detection, live Claude + active agy quotas), and `once` (atomic `config.json`/`state.json` under `C:\Users\nickw\makerchecker\`).
+- **Phase 4 (PC-hosted Dashboard behind Cloudflare Access PIN): DONE (18/18 tests + verified live locally and via HTTPS).**
+  - Pure Python 3.14 stdlib HTTP server (`dashboard/`, zero external deps, zero frontend build step) bound to loopback `127.0.0.1:8895` (`python -m dashboard`, launcher `scripts/run_dashboard.ps1`).
+  - Features: Maker/Checker selectors (4 choices, identical blocked, agy-vs-agy allowed with same-model warning), Persistent vs. Round-robin mode (applies to next PR, shows locked in-flight vs. next PR), account expiry/promo clocks, on-demand active-only quota refresh (Claude + active `agy` account only, never switches accounts), paginated GitHub repo dropdown (owner+collaborator, private included, `nickweseman/makerchecker` excluded, archived disabled) with auto-label creation + contract-file check + clone prep on add, global FIFO queue, parked-item Reassign & pre-existing item Confirm buttons, audit log tail, and Cloudflare Access 302 session-expiry auto-reload.
+  - Cloudflare provisioned in strict security order:
+    1. Self-hosted Cloudflare Access app `Maker-Checker` (`c2d4bfd2-181e-4441-8857-318b8ffefa04`) on `makerchecker.nickweseman.com` (path blank, `Nick only` Allow policy, One-time PIN IdP, `730h` session, zero bypasses) created **first**.
+    2. Tunnel `home-pc` (`5c0c4590-dbc0-450e-a1e8-2f944e552d1b`) ingress route `makerchecker.nickweseman.com -> http://127.0.0.1:8895` + proxied CNAME DNS record (`5ed4519069965135f406f85a7cd44d46`) created **second**.
+  - Verified live:
+    - Local `127.0.0.1:8895`: `/api/health` 200, `/api/state` 200, `/api/repos` returned 41 repos (2 private, `nickweseman/lift_log` present, `nickweseman/makerchecker` excluded), `/api/quotas/refresh` refreshed Claude + active `agy` without touching inactive accounts.
+    - External HTTPS: unauthenticated `GET https://makerchecker.nickweseman.com/` and `GET https://makerchecker.nickweseman.com/api/health` both returned `HTTP/1.1 302 Found` redirecting to `winter-field-b9db.cloudflareaccess.com`.
+    - Windows `gh.cmd` shim fix: added `find_gh_exe()` in `runner/github_ops.py` and used `gh api -X GET user/repos -f ...` (avoiding `&` in `cmd.exe`).
 
 ## Phase 0 Spike Results (2026-12-27)
 
@@ -48,10 +58,11 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - `MAKER.md`: Model-neutral Maker instructions (branch `mc/issue-<n>`, rebase, evidence bundle, escalation rules, final `MAKER_STATUS: READY|NEEDS-NICK` line).
 - `CHECKER.md`: Model-neutral Checker instructions (read-only verification, independent test run, `gh pr comment` review, exact final `VERDICT: APPROVED|DEFECTS|NEEDS-NICK` line).
 - `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `accounts.py`, `quota.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
-- `tests/test_runner.py`: Unit tests for runner guardrails, parsers, and state machine (`python -m unittest discover -s tests -v`).
+- `dashboard/`: Phase 4 loopback dashboard (`server.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
+- `scripts/`: PowerShell launchers (`run_dashboard.ps1`, `run_runner.ps1`).
+- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py` — `python -m unittest discover -s tests -v`).
 
 ## Where work picks up next
 
-1. **Phase 4**: PC-hosted dashboard at `makerchecker.nickweseman.com` (loopback bind, Cloudflare Access PIN first, then tunnel route) reading `%USERPROFILE%\makerchecker\state.json` and writing `%USERPROFILE%\makerchecker\config.json` (maker/checker selectors, persistent/round-robin mode, GitHub repo dropdown + watch list, quota + account-expiry display, parked-item Reassign button, pre-existing item confirmation).
-2. **Phase 5**: Muse scheduled poll for merged / `needs-nick` across watched repos.
-3. **Phase 6**: Add `nickweseman/lift_log` to the watch list and run one small feature end-to-end (plus forced quota-park and mid-round restart recovery tests).
+1. **Phase 5**: Muse scheduled poll (every 30 min) for newly merged PRs and `needs-nick` items across watched repos (configured in Muse; silent when nothing to report).
+2. **Phase 6**: Add `nickweseman/lift_log` to the watch list via `https://makerchecker.nickweseman.com`, start the runner (`scripts/run_runner.ps1`), and run one small feature end-to-end (plus forced quota-park and mid-round restart recovery tests).
