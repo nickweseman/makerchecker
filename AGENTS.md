@@ -6,6 +6,9 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 ## Status (as of 2026-12-29)
 
 - **Known limitation while hosted on the laptop:** the public site and `/mcp` go down whenever the laptop sleeps (Cloudflare shows its own error page). Seen 2026-12-29: asleep 00:15-07:17 Central, no code fault, recovered on wake. Windows sleeps it after 3 idle minutes on battery, never on idle when plugged in. Lasting fix is the `home-pc` deploy ("Where work picks up next" #3).
+- **Known gaps (2026-12-29, nothing done yet):**
+  - The agent account emails are in this public repo (`AGENTS.md`, the spec, `runner/config.py`, `dashboard/server.py`, tests, and git history), against the "no emails" rule. Cleanup not yet requested.
+  - The first dashboard load after the laptop woke took over 30 seconds (cause not found). Later `/api/state` calls took about 1.4 seconds.
 
 - **Phase 0 spike: 7/7 PASS.**
   - `agy` CLI `1.6.4` installed at `C:\Users\nickw\AppData\Local\agy\bin\agy.exe` (added to User PATH).
@@ -96,7 +99,8 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
    - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks).
    - Verify **mid-round runner restart** recovery (kill runner/agent mid-round -> restart -> relaunches that round once; 2nd interruption escalates to `needs-nick`).
    - Confirm **Phase 5** (Muse sends summary notifications for merged PRs / `needs-nick`).
-3. **Deploy to `home-pc` & flip `makerchecker.nickweseman.com` back from `laptop` when home**:
+3. **Deploy to `home-pc` & flip `makerchecker.nickweseman.com` back from `laptop` when home** (the code is ready: MCP + OAuth pushed to `master` in `e7f719e` on 2026-12-29, 23/23 tests passing):
+   - AI clients must reconnect after the move, because credentials and `oauth_store.json` are per PC: OAuth clients need approving again, and bearer clients need the new token unless the existing hash is copied over.
    - Pull `nickweseman/makerchecker` on `home-pc`, ensure standalone `gh` is installed & authenticated, run `python -m dashboard --mint-token` (or store the same bearer hash in Windows Credential Manager `makerchecker:mcp-bearer-hash`), and run `.\scripts\install_tasks.ps1 -StartNow`.
    - **Flip Cloudflare DNS CNAME** for `makerchecker.nickweseman.com` (record `5ed4519069965135f406f85a7cd44d46`, zone `9b4f2d65d81f9c86706bc0f86b712cdf`) back from `laptop` (`416362f3-05e6-4540-bebe-98b289f4e569.cfargotunnel.com`) to **`home-pc`** (`5c0c4590-dbc0-450e-a1e8-2f944e552d1b.cfargotunnel.com`, proxied) — the `home-pc` tunnel ingress rule is already in place.
    - Optionally remove the temporary `makerchecker.nickweseman.com` ingress rule from the `laptop` tunnel (`416362f3-05e6-4540-bebe-98b289f4e569`) and verify `https://makerchecker.nickweseman.com/mcp` (401 with `resource_metadata`), `/.well-known/oauth-protected-resource` (200), `/oauth/authorize` (302 Access login), and root `/` (302 Access login).
