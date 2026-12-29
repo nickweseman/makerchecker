@@ -15,6 +15,7 @@ from runner.config import (
     utc_now_iso,
 )
 
+from .oauth import OAuthProvider
 from .server import DEFAULT_HOST, DEFAULT_PORT, create_server
 
 
@@ -37,7 +38,29 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Terminate any existing dashboard PID before binding",
     )
+    parser.add_argument(
+        "--mint-token",
+        action="store_true",
+        help="Mint/rotate the static MCP bearer token (stores scrypt hash in Credential Manager and copies plaintext to clipboard)",
+    )
+    parser.add_argument(
+        "--revoke-oauth",
+        action="store_true",
+        help="Immediately revoke all OAuth 2.1 access and refresh tokens (static bearer token unaffected)",
+    )
     args = parser.parse_args(argv)
+
+    if args.mint_token:
+        provider = OAuthProvider()
+        provider.mint_bearer_token(clipboard=True)
+        print("Minted new MCP bearer token: scrypt hash stored in Windows Credential Manager; raw token copied to clipboard.", flush=True)
+        return 0
+
+    if args.revoke_oauth:
+        provider = OAuthProvider()
+        provider.revoke_all_oauth_grants()
+        print("Revoked all OAuth 2.1 grants and rotated signing key (static bearer token unaffected).", flush=True)
+        return 0
 
     pid_path = get_home_dir() / "dashboard.pid"
     if args.replace and pid_path.exists():

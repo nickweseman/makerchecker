@@ -249,5 +249,26 @@ class GitHubClient:
         cmd = "pr" if kind == "pr" else "issue"
         self._run([cmd, "comment", str(number), "--repo", repo, "--body", body])
 
+    def create_issue(self, repo: str, title: str, body: str, labels: list[str] | None = None) -> dict[str, Any]:
+        args = ["issue", "create", "--repo", repo, "--title", title, "--body", body]
+        for lbl in labels or []:
+            lbl = lbl.strip()
+            if lbl:
+                args.extend(["--label", lbl])
+        out = self._run(args).strip()
+        url = out.splitlines()[-1].strip() if out else ""
+        number: int | None = None
+        if "/issues/" in url:
+            tail = url.rsplit("/issues/", 1)[-1].strip("/")
+            if tail.isdigit():
+                number = int(tail)
+        return {
+            "repo": repo,
+            "number": number,
+            "url": url,
+            "title": title,
+            "labels": list(labels or []),
+        }
+
     def squash_merge(self, repo: str, pr_number: int) -> None:
         self._run(["pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"])

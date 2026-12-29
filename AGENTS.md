@@ -3,7 +3,9 @@
 Maker-Checker Agent System (`makerchecker.nickweseman.com`, repo `nickweseman/makerchecker`).
 Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
-## Status (as of 2026-12-28)
+## Status (as of 2026-12-29)
+
+- **Known limitation while hosted on the laptop:** the public site and `/mcp` go down whenever the laptop sleeps (Cloudflare shows its own error page). Seen 2026-12-29: asleep 00:15-07:17 Central, no code fault, recovered on wake. Windows sleeps it after 3 idle minutes on battery, never on idle when plugged in. Lasting fix is the `home-pc` deploy ("Where work picks up next" #3).
 
 - **Phase 0 spike: 7/7 PASS.**
   - `agy` CLI `1.6.4` installed at `C:\Users\nickw\AppData\Local\agy\bin\agy.exe` (added to User PATH).
@@ -40,11 +42,21 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
   - **2026-12-28 UI & operational upgrades (verified live, 18/18 tests passing):**
     - Redesigned dashboard UI (`dashboard/static/index.html`, `style.css`, `app.js`): dark control-plane aesthetic, 4-card KPI overview strip, top-priority In-Flight PR 3-stage pipeline stepper (`1. Maker -> 2. Checker -> 3. Merge`), visual quota progress bars with minimum-threshold markers, Swap Pair button, clickable GitHub links, filterable/searchable developer audit log terminal, and 15s auto-refresh.
     - All dashboard timestamps formatted in Central Time (`America/Chicago`, CST/CDT auto-handled) while keeping UTC ISO-8601 in `state.json`.
-    - Note on Cloudflare tunnels: `makerchecker.nickweseman.com` points to the **`home-pc`** tunnel (`5c0c4590-dbc0-450e-a1e8-2f944e552d1b`); Nick's laptop uses the **`laptop`** tunnel (`416362f3-05e6-4540-bebe-98b289f4e569`). By Nick's choice, `makerchecker.nickweseman.com` stays on `home-pc`, and the laptop uses `http://127.0.0.1:8895` locally.
-- **Phase 6 (End-to-end on Lift Log): FIRST FULL LOOP PASSED LIVE; remaining recovery checks + `fast-lane` test optional.**
+    - Note on Cloudflare tunnels: `makerchecker.nickweseman.com` DNS CNAME (`5ed4519069965135f406f85a7cd44d46`) is **temporarily pointed to the `laptop` tunnel** (`416362f3-05e6-4540-bebe-98b289f4e569`) so AI agents can connect to `https://makerchecker.nickweseman.com/mcp` while Nick is on the laptop. The `home-pc` tunnel (`5c0c4590-dbc0-450e-a1e8-2f944e552d1b`) ingress rule (`makerchecker.nickweseman.com -> http://127.0.0.1:8895`) is kept intact — **flip DNS back to `home-pc` once deployed at home** (see "Where work picks up next" #3).
+  - **2026-12-28 MCP Streamable HTTP endpoint + Dual Auth (`dashboard/mcp.py`, `dashboard/oauth.py`, 23/23 tests passing, verified live over HTTPS):**
+    - Mounted at `/mcp` (`https://makerchecker.nickweseman.com/mcp`, `http://127.0.0.1:8895/mcp`) with `Origin` validation, 11 tools (`get_status`, `get_queue`, `get_logs`, `refresh_quotas`, `update_assignment`, `list_github_repos`, `add_watched_repo`, `remove_watched_repo`, `reassign_parked_item`, `confirm_preexisting_item`, `create_task_issue`), and 3 resources (`makerchecker://state`, `makerchecker://config`, `makerchecker://logs`).
+    - **Dual auth (per `AGENTS-global.md`):**
+      - **Static bearer token:** scrypt hash stored in Windows Credential Manager (`makerchecker:mcp-bearer-hash`, never plaintext on disk). Rotate/mint via `python -m dashboard --mint-token` (copies raw token to clipboard via `clip.exe` without printing).
+      - **OAuth 2.1:** PKCE `S256` required, RFC 9728 `/.well-known/oauth-protected-resource`, RFC 8414 `/.well-known/oauth-authorization-server`, RFC 7591 DCR `POST /oauth/register` (rate-limited + capped), CSRF-protected consent screen `/oauth/authorize` (behind `Nick only` PIN, `makerchecker:write` opt-in), `POST /oauth/token` (HS256 JWT with `aud=https://makerchecker.nickweseman.com/mcp` + rotating SHA-256-hashed refresh tokens with reuse-family revocation), least-privilege scopes (`makerchecker:read`, `makerchecker:write`), and `401` with `WWW-Authenticate: Bearer ... resource_metadata=...`.
+      - **Instant OAuth revocation:** run `python -m dashboard --revoke-oauth` (rotates signing key in Credential Manager `makerchecker:oauth-signing-key` and clears `C:\Users\nickw\makerchecker\oauth_store.json`; static bearer token is unaffected).
+    - **Cloudflare Access 3-app layout:**
+      1. `Maker-Checker` (`c2d4bfd2-181e-4441-8857-318b8ffefa04`) on `makerchecker.nickweseman.com` -> `Nick only` PIN (covers `/`, `/api/*`, and `/oauth/authorize`).
+      2. `Maker-Checker MCP` (`00aaeee6-abaa-49cb-96e8-cf4e875710ce`) on `makerchecker.nickweseman.com/mcp` -> `AI bypass` (`9322fb38-dbec-4cb6-92a6-5d4ad5e616a7`).
+      3. `Maker-Checker OAuth` (`95c55352-f392-4801-a480-c4e8855702e7`) on `/.well-known/oauth-*`, `/oauth/token`, `/oauth/register` -> `AI bypass`.
+- **Phase 6 (End-to-end on Lift Log): FULL LOOP AND `fast-lane` PASSED LIVE; recovery checks remain.**
   - **Full loop verified live (2026-12-28) on `nickweseman/lift_log#1` -> PR `#2`** (`Today screen: show "Choose a body part TEST" heading`):
     - Maker (`claude`) opened PR `#2` (`READY`, updated `public/js/ui-today.js`, `public/sw.js`, `tests/workflow.test.mjs`, `AGENTS.md`) -> Runner flipped to `needs-checker` -> Checker (`agy:controlman756@gmail.com`) independently verified & posted `VERDICT: APPROVED` -> Runner squash-merged PR `#2` (`260e1ce`), closed `#1`, and Cloudflare Pages (`lift-log`) deployed cleanly to `https://lift.nickweseman.com` (`status: success`).
-  - **`fast-lane` (maker-only route) ready**: added `"fast-lane"` to `STATE_LABELS` in `runner/config.py` and created the `fast-lane` label live on `nickweseman/lift_log`. File an issue with both `needs-maker` and `fast-lane` to skip Checker and auto-merge if `npm test` passes.
+  - **`fast-lane` (maker-only route) verified live 2026-12-28**: `nickweseman/lift_log#3` -> PR `#4` skipped Checker, passed tests (`fast_lane_approved`), and auto-merged (`32c0dae`), reverting the test heading. Setup: added `"fast-lane"` to `STATE_LABELS` in `runner/config.py` and created the `fast-lane` label live on `nickweseman/lift_log`. File an issue with both `needs-maker` and `fast-lane` to skip Checker and auto-merge if `npm test` passes.
 - **Operational setup on laptop (DONE & verified live 2026-12-28):**
   - Created `scripts/install_tasks.ps1` (supports `-StartNow` and `-Uninstall`) and registered two **windowless** Windows Scheduled Tasks at logon (`nickw`):
     - `MakerChecker-Dashboard`: `pythonw.exe -m dashboard --host 127.0.0.1 --port 8895 --replace` (PID tracked in `C:\Users\nickw\makerchecker\dashboard.pid`, stdio logged to `C:\Users\nickw\makerchecker\logs\dashboard.log`).
@@ -73,18 +85,18 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - `MAKER.md`: Model-neutral Maker instructions (branch `mc/issue-<n>`, rebase, evidence bundle, escalation rules, final `MAKER_STATUS: READY|NEEDS-NICK` line).
 - `CHECKER.md`: Model-neutral Checker instructions (read-only verification, independent test run, `gh pr comment` review, exact final `VERDICT: APPROVED|DEFECTS|NEEDS-NICK` line).
 - `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `accounts.py`, `quota.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
-- `dashboard/`: Phase 4 loopback dashboard (`server.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
+- `dashboard/`: Phase 4 loopback dashboard + MCP + OAuth 2.1 (`server.py`, `mcp.py`, `oauth.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
 - `scripts/`: PowerShell launchers and Task Scheduler installer (`run_dashboard.ps1`, `run_runner.ps1`, `install_tasks.ps1`).
-- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py` — `python -m unittest discover -s tests -v`).
+- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py` — `python -m unittest discover -s tests -v`).
 
 ## Where work picks up next
 
 1. **Both services are already running windowless on this laptop** via Windows Scheduled Tasks (`MakerChecker-Dashboard` at `http://127.0.0.1:8895` and `MakerChecker-Runner` polling every 3 minutes). Rerunning either in Task Scheduler kills the old PID and starts a fresh instance.
-2. **Test `fast-lane` (maker-only) & revert Lift Log test heading**:
-   - File an issue on `nickweseman/lift_log` with labels `needs-maker` + `fast-lane` to revert `"Choose a body part TEST"` back to `"Choose a body part"` and confirm the runner skips Checker, runs `npm test`, and auto-merges (`fast_lane_approved`).
-3. **Remaining Phase 6 guardrail drills & Phase 5 confirmation**:
+2. **Remaining Phase 6 guardrail drills & Phase 5 confirmation**:
    - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks).
    - Verify **mid-round runner restart** recovery (kill runner/agent mid-round -> restart -> relaunches that round once; 2nd interruption escalates to `needs-nick`).
    - Confirm **Phase 5** (Muse sends summary notifications for merged PRs / `needs-nick`).
-4. **Deploy to `home-pc` when ready for external `https://makerchecker.nickweseman.com`**:
-   - Pull `nickweseman/makerchecker` on `home-pc`, ensure standalone `gh` is installed & authenticated, and run `.\scripts\install_tasks.ps1 -StartNow`.
+3. **Deploy to `home-pc` & flip `makerchecker.nickweseman.com` back from `laptop` when home**:
+   - Pull `nickweseman/makerchecker` on `home-pc`, ensure standalone `gh` is installed & authenticated, run `python -m dashboard --mint-token` (or store the same bearer hash in Windows Credential Manager `makerchecker:mcp-bearer-hash`), and run `.\scripts\install_tasks.ps1 -StartNow`.
+   - **Flip Cloudflare DNS CNAME** for `makerchecker.nickweseman.com` (record `5ed4519069965135f406f85a7cd44d46`, zone `9b4f2d65d81f9c86706bc0f86b712cdf`) back from `laptop` (`416362f3-05e6-4540-bebe-98b289f4e569.cfargotunnel.com`) to **`home-pc`** (`5c0c4590-dbc0-450e-a1e8-2f944e552d1b.cfargotunnel.com`, proxied) — the `home-pc` tunnel ingress rule is already in place.
+   - Optionally remove the temporary `makerchecker.nickweseman.com` ingress rule from the `laptop` tunnel (`416362f3-05e6-4540-bebe-98b289f4e569`) and verify `https://makerchecker.nickweseman.com/mcp` (401 with `resource_metadata`), `/.well-known/oauth-protected-resource` (200), `/oauth/authorize` (302 Access login), and root `/` (302 Access login).

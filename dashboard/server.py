@@ -29,6 +29,9 @@ from runner.config import (
 from runner.github_ops import GitHubClient, find_gh_exe
 from runner.state import choose_next_assignment, load_state
 
+from .mcp import MCPDispatcher, is_allowed_origin
+from .oauth import AuthContext, OAuthProvider
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8895
 
@@ -392,11 +395,46 @@ class DashboardApp:
                 self._save_config(cfg)
         return self.get_dashboard_payload()
 
+    def get_log_tail(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return up to `limit` most recent runner audit log entries."""
+        with self._lock:
+            st = load_state(self.home)
+            entries = st.get("log_tail") or []
+            return list(entries[-max(1, min(200, int(limit))) :])
+
+    def create_task_issue(
+        self,
+        repo: str,
+        title: str,
+        body: str,
+        labels: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a Maker-Checker GitHub issue on a watched repository."""
+        with self._lock:
+            cfg = self._load_or_default_config()
+            target = next((w for w in cfg.watched_repos if w.repo.lower() == repo.lower()), None)
+            if not target:
+                raise KeyError(f"Repo '{repo}' is not watched; add it to watched_repos first")
+            canonical_repo = target.repo
+        return self.gh.create_issue(
+            repo=canonical_repo,
+            title=title,
+            body=body,
+            labels=labels or ["needs-maker"],
+        )
+
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
-def make_handler(app: DashboardApp) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    app: DashboardApp,
+    mcp_token: str | None = None,
+    oauth_provider: OAuthProvider | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    mcp_dispatcher = MCPDispatcher(app)
+    oauth = oauth_provider or OAuthProvider(home=app.home, bearer_token_override=mcp_token)
+
     class DashboardHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             # Keep stdout quiet in tests; log concisely otherwise
@@ -426,22 +464,106 @@ def make_handler(app: DashboardApp) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json_body(self) -> dict[str, Any]:
+        def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+
+        def _drain_body(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if 0 < length <= 65536:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
+
+        def _check_mcp_origin(self) -> bool:
+            origin = self.headers.get("Origin")
+            if not is_allowed_origin(origin):
+                self._drain_body()
+                self._send_json({"error": "Forbidden origin"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
+        def _send_html(self, html_body: str, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
+            raw = html_body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_mcp_auth(self) -> AuthContext | None:
+            auth = self.headers.get("Authorization")
+            ctx = oauth.authenticate_mcp_request(auth)
+            if ctx is None:
+                self._drain_body()
+                raw = json.dumps({"error": "Unauthorized: valid Bearer or OAuth 2.1 token required"}).encode("utf-8")
+                self.send_response(HTTPStatus.UNAUTHORIZED)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("WWW-Authenticate", oauth.www_authenticate_header())
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return None
+            return ctx
+
+        def _read_raw_json_body(self) -> Any:
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
-                return {}
+                return None
             raw = self.rfile.read(length)
-            data = json.loads(raw.decode("utf-8"))
+            return json.loads(raw.decode("utf-8"))
+
+        def _read_json_body(self) -> dict[str, Any]:
+            data = self._read_raw_json_body()
+            if data is None:
+                return {}
             if not isinstance(data, dict):
                 raise ValueError("JSON body must be an object")
             return data
+
+        def do_OPTIONS(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/mcp":
+                if not self._check_mcp_origin():
+                    return
+                self._send_empty(
+                    HTTPStatus.NO_CONTENT,
+                    {"Allow": "POST, DELETE, OPTIONS"},
+                )
+                return
+            self._send_json({"error": "Not found"}, status=404)
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
             try:
-                if path in ("/", "/index.html"):
+                if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
+                    self._send_json(oauth.protected_resource_metadata())
+                elif path == "/.well-known/oauth-authorization-server":
+                    self._send_json(oauth.authorization_server_metadata())
+                elif path == "/oauth/authorize":
+                    flat_qs = {k: (v[0] if v else "") for k, v in qs.items()}
+                    status, html_body, cookie = oauth.render_authorize_page(flat_qs)
+                    extra = {"Set-Cookie": cookie} if cookie else None
+                    self._send_html(html_body, status=status, extra_headers=extra)
+                elif path == "/mcp":
+                    if not self._check_mcp_origin() or self._check_mcp_auth() is None:
+                        return
+                    self._send_empty(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        {"Allow": "POST, DELETE, OPTIONS"},
+                    )
+                elif path in ("/", "/index.html"):
                     self._send_static("index.html", "text/html; charset=utf-8")
                 elif path == "/static/style.css":
                     self._send_static("style.css", "text/css; charset=utf-8")
@@ -462,6 +584,70 @@ def make_handler(app: DashboardApp) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if path == "/oauth/register":
+                try:
+                    body = self._read_json_body()
+                except Exception as exc:
+                    self._send_json({"error": "invalid_client_metadata", "error_description": str(exc)}, status=400)
+                    return
+                remote_ip = self.headers.get("CF-Connecting-IP") or (self.client_address[0] if self.client_address else "127.0.0.1")
+                status, resp = oauth.register_client(body, remote_ip=remote_ip)
+                self._send_json(resp, status=status)
+                return
+
+            if path == "/oauth/authorize":
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
+                form_values = urllib.parse.parse_qs(raw, keep_blank_values=True)
+                status, html_body, location = oauth.handle_authorize_submit(
+                    form_values,
+                    self.headers.get("Cookie"),
+                )
+                if status == 302 and location:
+                    self._send_empty(302, {"Location": location})
+                else:
+                    self._send_html(html_body, status=status)
+                return
+
+            if path == "/oauth/token":
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                if "application/json" in ctype:
+                    try:
+                        parsed_json = json.loads(raw or "{}")
+                        form = {str(k): str(v) for k, v in parsed_json.items()} if isinstance(parsed_json, dict) else {}
+                    except Exception:
+                        self._send_json({"error": "invalid_request", "error_description": "Invalid JSON body"}, status=400)
+                        return
+                else:
+                    qs_map = urllib.parse.parse_qs(raw, keep_blank_values=True)
+                    form = {k: (v[0] if v else "") for k, v in qs_map.items()}
+                status, resp = oauth.handle_token_request(form, auth_header=self.headers.get("Authorization"))
+                self._send_json(resp, status=status)
+                return
+
+            if path == "/mcp":
+                if not self._check_mcp_origin():
+                    return
+                auth_ctx = self._check_mcp_auth()
+                if auth_ctx is None:
+                    return
+                try:
+                    payload = self._read_raw_json_body()
+                except json.JSONDecodeError as exc:
+                    self._send_json(
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                status, response = mcp_dispatcher.handle_payload(payload, scopes=auth_ctx.scopes)
+                if response is None:
+                    self._send_empty(status)
+                else:
+                    self._send_json(response, status=status)
+                return
+
             try:
                 body = self._read_json_body()
                 if path == "/api/config":
@@ -494,7 +680,11 @@ def make_handler(app: DashboardApp) -> type[BaseHTTPRequestHandler]:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             try:
-                if path.startswith("/api/watched-repos/"):
+                if path == "/mcp":
+                    if not self._check_mcp_origin() or self._check_mcp_auth() is None:
+                        return
+                    self._send_empty(HTTPStatus.OK)
+                elif path.startswith("/api/watched-repos/"):
                     repo = urllib.parse.unquote(path[len("/api/watched-repos/") :]).strip("/")
                     self._send_json(app.remove_watched_repo(repo))
                 else:
@@ -511,6 +701,11 @@ def create_server(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     app: DashboardApp | None = None,
+    mcp_token: str | None = None,
+    oauth_provider: OAuthProvider | None = None,
 ) -> ThreadingHTTPServer:
     dashboard_app = app or DashboardApp()
-    return ThreadingHTTPServer((host, port), make_handler(dashboard_app))
+    return ThreadingHTTPServer(
+        (host, port),
+        make_handler(dashboard_app, mcp_token=mcp_token, oauth_provider=oauth_provider),
+    )
