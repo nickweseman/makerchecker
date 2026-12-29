@@ -54,7 +54,6 @@ class TestDashboardHTTP(unittest.TestCase):
             home=self.home,
             gh=self.gh,
             repo_lister=lambda: list(self.repos),
-            contract_checker=lambda repo: ["SPEC.md", "ACCEPTANCE.md"],
             clone_preparer=lambda repo, role="maker", home=None: (self.cloned.append(repo) or self.home),
             active_agy_getter=lambda: "controlman756@gmail.com",
             gui_detector=lambda: accounts.GuiStatus(True, 5, ["Antigravity"], 100),
@@ -140,7 +139,7 @@ class TestDashboardHTTP(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("Cannot watch", err["error"])
 
-        # Add Lift Log -> ensures labels, checks contracts, prepares clone, persists config
+        # Add Lift Log -> ensures labels, prepares clone, persists config
         status, data = self._req(
             "POST",
             "/api/watched-repos",
@@ -150,7 +149,6 @@ class TestDashboardHTTP(unittest.TestCase):
         entry = self._wait_for_setup()
         self.assertEqual((entry["labels_status"], entry["clone_status"]), ("ready", "ready"))
         self.assertIn("needs-maker", entry["created_labels"])
-        self.assertEqual(entry["missing_contracts"], ["SPEC.md", "ACCEPTANCE.md"])
         self.assertEqual(self.gh.ensured, ["nickweseman/lift_log"])
         self.assertEqual(self.cloned, ["nickweseman/lift_log"])
 
@@ -182,11 +180,7 @@ class TestDashboardHTTP(unittest.TestCase):
         while True:
             _, st = self._req("GET", "/api/state")
             entry = st["config"]["watched_repos"][0]
-            busy = (
-                entry["labels_status"] == "running"
-                or entry["clone_status"] == "cloning"
-                or not entry["missing_contracts"]
-            )
+            busy = entry["labels_status"] == "running" or entry["clone_status"] == "cloning"
             if not busy or time.monotonic() > deadline:
                 return entry
             time.sleep(0.02)
@@ -222,7 +216,6 @@ class TestDashboardHTTP(unittest.TestCase):
         res = self.app.add_watched_repo({"repo": "nickweseman/lift_log"})
         self.assertEqual(res["labels_status"], "ready")
         self.assertIn("needs-maker", res["created_labels"])
-        self.assertEqual(res["missing_contracts"], ["SPEC.md", "ACCEPTANCE.md"])
 
 
 if __name__ == "__main__":

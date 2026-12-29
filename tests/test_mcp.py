@@ -78,7 +78,6 @@ class TestMCPEndpoint(unittest.TestCase):
             home=self.home,
             gh=self.gh,
             repo_lister=lambda: list(self.repos),
-            contract_checker=lambda repo: ["SPEC.md"],
             clone_preparer=lambda repo, role="maker", home=None: (self.cloned.append(repo) or self.home),
             active_agy_getter=lambda: "controlman756@gmail.com",
             gui_detector=lambda: accounts.GuiStatus(False, 0, [], 5000),

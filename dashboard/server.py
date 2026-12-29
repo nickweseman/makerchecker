@@ -69,8 +69,6 @@ ACCOUNT_METADATA: dict[str, dict[str, Any]] = {
     },
 }
 
-CONTRACT_FILES = ("SPEC.md", "ACCEPTANCE.md", "DECISIONS.md", "STATUS.md")
-
 
 def list_github_repos_via_gh() -> list[dict[str, Any]]:
     """Fetch all GitHub repos Nick can access (owner + collaborator, private included, paginated)."""
@@ -140,28 +138,6 @@ def list_github_repos_via_gh() -> list[dict[str, Any]]:
     return result
 
 
-def check_repo_contract_files_via_gh(repo: str) -> list[str]:
-    """Return list of missing contract files (SPEC.md/ACCEPTANCE.md/DECISIONS.md/STATUS.md)."""
-    proc = subprocess.run(
-        [find_gh_exe(), "api", f"repos/{repo}/contents"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=20,
-        stdin=subprocess.DEVNULL,
-        creationflags=NO_WINDOW,
-    )
-    if proc.returncode != 0:
-        return list(CONTRACT_FILES)
-    try:
-        items = json.loads(proc.stdout or "[]")
-        names = {str(it.get("name", "")).upper() for it in items if isinstance(it, dict)}
-        return [f for f in CONTRACT_FILES if f.upper() not in names]
-    except Exception:
-        return list(CONTRACT_FILES)
-
-
 class DashboardApp:
     """Application state and business logic for the Maker-Checker dashboard."""
 
@@ -170,7 +146,6 @@ class DashboardApp:
         home: Path | None = None,
         gh: GitHubClient | None = None,
         repo_lister: Callable[[], list[dict[str, Any]]] = list_github_repos_via_gh,
-        contract_checker: Callable[[str], list[str]] = check_repo_contract_files_via_gh,
         clone_preparer: Callable[..., Path] = git_ops.ensure_clone,
         active_agy_getter: Callable[[], str | None] = accounts.get_active_agy_account,
         gui_detector: Callable[[], accounts.GuiStatus] = accounts.detect_antigravity_gui,
@@ -180,7 +155,6 @@ class DashboardApp:
         self.home = home or get_home_dir()
         self.gh = gh or GitHubClient()
         self.repo_lister = repo_lister
-        self.contract_checker = contract_checker
         self.clone_preparer = clone_preparer
         self.active_agy_getter = active_agy_getter
         self.gui_detector = gui_detector
@@ -191,7 +165,6 @@ class DashboardApp:
         self._repos_cache: list[dict[str, Any]] | None = None
         self._repos_cached_at: str | None = None
         self._live_quotas: dict[str, dict[str, Any]] = {}
-        self._contract_warnings: dict[str, list[str]] = {}
         # repo -> background setup progress (labels_status, clone_status, errors); only repos added since startup
         self._repo_setup: dict[str, dict[str, Any]] = {}
         self._last_gui: accounts.GuiStatus | None = None
@@ -240,7 +213,6 @@ class DashboardApp:
             watched_out = []
             for wr in cfg.watched_repos:
                 d = wr.to_dict()
-                d["missing_contracts"] = self._contract_warnings.get(wr.repo, [])
                 d.update(self._repo_setup.get(wr.repo) or {})
                 watched_out.append(d)
 
@@ -344,21 +316,17 @@ class DashboardApp:
                 )
             )
             self._save_config(cfg)
-            self._contract_warnings.pop(repo, None)
             self._repo_setup[repo] = setup
             last_gui = self._last_gui
 
         # GitHub setup runs in the background (the network can stall for seconds) and reports through
         # each repo's setup fields. The runner also ensures labels and clones on demand.
-        jobs = [
-            threading.Thread(target=job, args=(repo, setup), daemon=True)
-            for job in (self._setup_labels, self._setup_contracts, self._setup_clone)
-        ]
-        for job in jobs:
-            job.start()
+        labels_job = threading.Thread(target=self._setup_labels, args=(repo, setup), daemon=True)
+        clone_job = threading.Thread(target=self._setup_clone, args=(repo, setup), daemon=True)
+        labels_job.start()
+        clone_job.start()
         if wait_for_labels:
-            for job in jobs[:2]:
-                job.join()
+            labels_job.join()
 
         # The last GUI reading is display-only here and is refreshed by the page's next poll
         state = self.get_dashboard_payload(gui=last_gui)
@@ -366,7 +334,6 @@ class DashboardApp:
             return {
                 "repo": repo,
                 **setup,
-                "missing_contracts": self._contract_warnings.get(repo, []),
                 "state": state,
             }
 
@@ -378,12 +345,6 @@ class DashboardApp:
             result = {"labels_status": "error", "label_error": str(exc)}
         with self._lock:
             setup.update(result)
-
-    def _setup_contracts(self, repo: str, setup: dict[str, Any]) -> None:
-        missing = self.contract_checker(repo)
-        with self._lock:
-            if self._repo_setup.get(repo) is setup:  # not removed and re-added meanwhile
-                self._contract_warnings[repo] = missing
 
     def _setup_clone(self, repo: str, setup: dict[str, Any]) -> None:
         result = {"clone_status": "ready"}

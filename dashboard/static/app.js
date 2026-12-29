@@ -393,10 +393,6 @@
     } else {
       $("watchedReposList").innerHTML = watched
         .map((w) => {
-          const warn =
-            w.missing_contracts && w.missing_contracts.length
-              ? `<div class="small" style="color:#fcd34d;margin-top:4px;">Missing: ${escapeHtml(w.missing_contracts.join(", "))} (issue criteria still drive the loop)</div>`
-              : "";
           const setupPill = isSettingUp(w) ? `<span class="pill pill-muted pill-xs">Setting up…</span>` : "";
           const createdLabels =
             w.created_labels && w.created_labels.length
@@ -419,7 +415,6 @@
                 </div>
                 <div class="small muted">Added ${escapeHtml(formatCentralTime(w.added_at || "", true) || "—")}</div>
                 ${createdLabels}
-                ${warn}
                 ${setupErrors}
               </div>
               <button class="btn btn-danger btn-sm" data-remove-repo="${escapeHtml(w.repo)}">Remove</button>

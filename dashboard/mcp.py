@@ -193,7 +193,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "add_watched_repo",
             "description": (
                 "Add a GitHub repository ('owner/name') to the Maker-Checker watch list, "
-                "auto-create state labels, check contract files, and prepare the local clone."
+                "auto-create state labels, and prepare the local clone in the background."
             ),
             "inputSchema": {
                 "type": "object",
@@ -637,7 +637,6 @@ class MCPDispatcher:
                 "repo": res["repo"],
                 "created_labels": res["created_labels"],
                 "label_error": res["label_error"],
-                "missing_contracts": res["missing_contracts"],
                 # Cloning continues in the background; get_status shows the final clone_status
                 "clone_status": res["clone_status"],
                 "clone_error": res["clone_error"],

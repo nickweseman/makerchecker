@@ -6,13 +6,13 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 ## Status (as of 2026-12-29)
 
 - **Fast repo add (2026-12-29, 27/27 tests passing):** adding a watched repo in the dashboard responds in about 0.05 s (was about 6 s, longer when labels had to be created).
-  - The repo is saved to `config.json` first. Labels, contract check, and clone then run in background threads (`DashboardApp.add_watched_repo` in `dashboard/server.py`). Progress and errors show on the repo's row (`labels_status`, `clone_status`, `label_error`, `clone_error` in `/api/state`; in memory only, lost on dashboard restart).
+  - The repo is saved to `config.json` first. Labels and clone then run in background threads (`DashboardApp.add_watched_repo` in `dashboard/server.py`). Progress and errors show on the repo's row (`labels_status`, `clone_status`, `label_error`, `clone_error` in `/api/state`; in memory only, lost on dashboard restart).
   - MCP `add_watched_repo` still waits for labels, because `create_task_issue` needs them. It no longer waits for the clone, and returns `clone_status`.
   - `ensure_clone` clones into a temp folder (`.cloning-*`) and renames it into place, so the runner never sees a half-finished clone. A leftover `.cloning-*` folder means the process was killed mid-clone.
   - Why background: on 2026-12-29 the laptop's connection stalled 2-5 s on many HTTPS requests, to Cloudflare as well as GitHub.
   - Verified with a throwaway home folder in the built-in Chromium browser, on a repo that already had its labels. Creating missing labels in parallel is unit-tested only.
   - Live since 2026-12-29 08:36 Central: both scheduled tasks were restarted on this code. The runner came back idle with no errors logged, public `/` returned 302, and `/mcp` without a token returned 401.
-- **Contract-file warning ("Missing: SPEC.md, ...") is informational (checked 2026-12-29):** nothing creates those files automatically. `MAKER.md` and `CHECKER.md` only read them if present. Open option, not approved: warn only about `SPEC.md` and `AGENTS.md`, which would change the spec.
+- **Contract-file warning removed (approved by Nick 2026-12-29):** the dashboard and MCP no longer check for `SPEC.md`/`ACCEPTANCE.md`/`DECISIONS.md`/`STATUS.md` (`missing_contracts` is gone). The check ran only on add, was forgotten on restart, and reported every file missing when GitHub was unreachable. `MAKER.md` and `CHECKER.md` still read those files if present. **For Muse:** `maker-checker-spec.md` still calls for this warning and needs updating.
 - **Known limitation while hosted on the laptop:** the public site and `/mcp` go down whenever the laptop sleeps (Cloudflare shows its own error page). Seen 2026-12-29: asleep 00:15-07:17 Central, no code fault, recovered on wake. Windows sleeps it after 3 idle minutes on battery, never on idle when plugged in. Lasting fix is the `home-pc` deploy ("Where work picks up next" #3).
 - **Known gaps (2026-12-29, nothing done yet):**
   - The agent account emails are in this public repo (`AGENTS.md`, the spec, `runner/config.py`, `dashboard/server.py`, tests, and git history), against the "no emails" rule. Cleanup not yet requested.
@@ -42,7 +42,7 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
   - Verified live on this PC: `init-config`, `status --check-quota` (live `CredReadW` active account `controlman756@gmail.com`, GUI process/window detection, live Claude + active agy quotas), and `once` (atomic `config.json`/`state.json` under `C:\Users\nickw\makerchecker\`).
 - **Phase 4 (PC-hosted Dashboard behind Cloudflare Access PIN): DONE (18/18 tests + verified live locally and via HTTPS).**
   - Pure Python 3.14 stdlib HTTP server (`dashboard/`, zero external deps, zero frontend build step) bound to loopback `127.0.0.1:8895` (`python -m dashboard`, launcher `scripts/run_dashboard.ps1`).
-  - Features: Maker/Checker selectors (4 choices, identical blocked, agy-vs-agy allowed with same-model warning), Persistent vs. Round-robin mode (applies to next PR, shows locked in-flight vs. next PR), account expiry/promo clocks, on-demand active-only quota refresh (Claude + active `agy` account only, never switches accounts), paginated GitHub repo dropdown (owner+collaborator, private included, `nickweseman/makerchecker` excluded, archived disabled) with auto-label creation + contract-file check + clone prep on add, global FIFO queue, parked-item Reassign & pre-existing item Confirm buttons, audit log tail, and Cloudflare Access 302 session-expiry auto-reload.
+  - Features: Maker/Checker selectors (4 choices, identical blocked, agy-vs-agy allowed with same-model warning), Persistent vs. Round-robin mode (applies to next PR, shows locked in-flight vs. next PR), account expiry/promo clocks, on-demand active-only quota refresh (Claude + active `agy` account only, never switches accounts), paginated GitHub repo dropdown (owner+collaborator, private included, `nickweseman/makerchecker` excluded, archived disabled) with auto-label creation + clone prep on add, global FIFO queue, parked-item Reassign & pre-existing item Confirm buttons, audit log tail, and Cloudflare Access 302 session-expiry auto-reload.
   - Cloudflare provisioned in strict security order:
     1. Self-hosted Cloudflare Access app `Maker-Checker` (`c2d4bfd2-181e-4441-8857-318b8ffefa04`) on `makerchecker.nickweseman.com` (path blank, `Nick only` Allow policy, One-time PIN IdP, `730h` session, zero bypasses) created **first**.
     2. Tunnel `home-pc` (`5c0c4590-dbc0-450e-a1e8-2f944e552d1b`) ingress route `makerchecker.nickweseman.com -> http://127.0.0.1:8895` + proxied CNAME DNS record (`5ed4519069965135f406f85a7cd44d46`) created **second**.
@@ -99,6 +99,10 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - `dashboard/`: Phase 4 loopback dashboard + MCP + OAuth 2.1 (`server.py`, `mcp.py`, `oauth.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
 - `scripts/`: PowerShell launchers and Task Scheduler installer (`run_dashboard.ps1`, `run_runner.ps1`, `install_tasks.ps1`).
 - `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py` — `python -m unittest discover -s tests -v`).
+
+## Decided: do not raise again
+
+- Missing contract-file warning on watched repos: removed 2026-12-29. The loop runs from issue acceptance criteria, and the warning was unreliable noise.
 
 ## Where work picks up next
 
