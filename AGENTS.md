@@ -5,6 +5,14 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-29)
 
+- **Fast repo add (2026-12-29, 27/27 tests passing):** adding a watched repo in the dashboard responds in about 0.05 s (was about 6 s, longer when labels had to be created).
+  - The repo is saved to `config.json` first. Labels, contract check, and clone then run in background threads (`DashboardApp.add_watched_repo` in `dashboard/server.py`). Progress and errors show on the repo's row (`labels_status`, `clone_status`, `label_error`, `clone_error` in `/api/state`; in memory only, lost on dashboard restart).
+  - MCP `add_watched_repo` still waits for labels, because `create_task_issue` needs them. It no longer waits for the clone, and returns `clone_status`.
+  - `ensure_clone` clones into a temp folder (`.cloning-*`) and renames it into place, so the runner never sees a half-finished clone. A leftover `.cloning-*` folder means the process was killed mid-clone.
+  - Why background: on 2026-12-29 the laptop's connection stalled 2-5 s on many HTTPS requests, to Cloudflare as well as GitHub.
+  - Verified with a throwaway home folder in the built-in Chromium browser, on a repo that already had its labels. Creating missing labels in parallel is unit-tested only.
+  - Live since 2026-12-29 08:36 Central: both scheduled tasks were restarted on this code. The runner came back idle with no errors logged, public `/` returned 302, and `/mcp` without a token returned 401.
+- **Contract-file warning ("Missing: SPEC.md, ...") is informational (checked 2026-12-29):** nothing creates those files automatically. `MAKER.md` and `CHECKER.md` only read them if present. Open option, not approved: warn only about `SPEC.md` and `AGENTS.md`, which would change the spec.
 - **Known limitation while hosted on the laptop:** the public site and `/mcp` go down whenever the laptop sleeps (Cloudflare shows its own error page). Seen 2026-12-29: asleep 00:15-07:17 Central, no code fault, recovered on wake. Windows sleeps it after 3 idle minutes on battery, never on idle when plugged in. Lasting fix is the `home-pc` deploy ("Where work picks up next" #3).
 - **Known gaps (2026-12-29, nothing done yet):**
   - The agent account emails are in this public repo (`AGENTS.md`, the spec, `runner/config.py`, `dashboard/server.py`, tests, and git history), against the "no emails" rule. Cleanup not yet requested.

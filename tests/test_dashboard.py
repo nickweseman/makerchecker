@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -146,9 +147,12 @@ class TestDashboardHTTP(unittest.TestCase):
             {"repo": "nickweseman/lift_log", "test_command": "npm test"},
         )
         self.assertEqual(status, 201)
+        entry = self._wait_for_setup()
+        self.assertEqual((entry["labels_status"], entry["clone_status"]), ("ready", "ready"))
+        self.assertIn("needs-maker", entry["created_labels"])
+        self.assertEqual(entry["missing_contracts"], ["SPEC.md", "ACCEPTANCE.md"])
         self.assertEqual(self.gh.ensured, ["nickweseman/lift_log"])
         self.assertEqual(self.cloned, ["nickweseman/lift_log"])
-        self.assertEqual(data["missing_contracts"], ["SPEC.md", "ACCEPTANCE.md"])
 
         # Repos endpoint marks lift_log as watched
         status, rdata = self._req("GET", "/api/repos")
@@ -172,6 +176,53 @@ class TestDashboardHTTP(unittest.TestCase):
         status, ddata = self._req("DELETE", "/api/watched-repos/nickweseman%2Flift_log")
         self.assertEqual(status, 200)
         self.assertEqual(ddata["config"]["watched_repos"], [])
+
+    def _wait_for_setup(self) -> dict:
+        deadline = time.monotonic() + 5
+        while True:
+            _, st = self._req("GET", "/api/state")
+            entry = st["config"]["watched_repos"][0]
+            busy = (
+                entry["labels_status"] == "running"
+                or entry["clone_status"] == "cloning"
+                or not entry["missing_contracts"]
+            )
+            if not busy or time.monotonic() > deadline:
+                return entry
+            time.sleep(0.02)
+
+    def test_add_repo_does_not_wait_for_github_and_reports_failures(self) -> None:
+        release = threading.Event()
+
+        def blocked_then_fail(what: str):
+            def run(*_args: object, **_kw: object) -> None:
+                release.wait(10)
+                raise RuntimeError(f"{what} boom")
+
+            return run
+
+        self.app.clone_preparer = blocked_then_fail("clone")
+        self.gh.ensure_labels = blocked_then_fail("label")
+        try:
+            # Responds (and saves the repo) while all GitHub work is still blocked
+            status, data = self._req("POST", "/api/watched-repos", {"repo": "nickweseman/lift_log"})
+            self.assertEqual(status, 201)
+            entry = data["state"]["config"]["watched_repos"][0]
+            self.assertEqual((entry["labels_status"], entry["clone_status"]), ("running", "cloning"))
+            self.assertEqual(config.load_config(self.home).watched_repos[0].repo, "nickweseman/lift_log")
+        finally:
+            release.set()
+        entry = self._wait_for_setup()
+        self.assertEqual((entry["labels_status"], entry["clone_status"]), ("error", "error"))
+        self.assertIn("label boom", entry["label_error"])
+        self.assertIn("clone boom", entry["clone_error"])
+
+    def test_add_repo_default_waits_for_labels(self) -> None:
+        # MCP path: labels must exist on return so create_task_issue can use them right away
+        res = self.app.add_watched_repo({"repo": "nickweseman/lift_log"})
+        self.assertEqual(res["labels_status"], "ready")
+        self.assertIn("needs-maker", res["created_labels"])
+        self.assertEqual(res["missing_contracts"], ["SPEC.md", "ACCEPTANCE.md"])
 
 
 if __name__ == "__main__":

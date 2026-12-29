@@ -1,6 +1,8 @@
 (() => {
   let currentState = null;
   let allRepos = [];
+  let setupPollTimer = null;
+  const isSettingUp = (w) => w.labels_status === "running" || w.clone_status === "cloning";
   let activeLogFilter = "all";
   let bannerTimer = null;
 
@@ -395,20 +397,42 @@
             w.missing_contracts && w.missing_contracts.length
               ? `<div class="small" style="color:#fcd34d;margin-top:4px;">Missing: ${escapeHtml(w.missing_contracts.join(", "))} (issue criteria still drive the loop)</div>`
               : "";
+          const setupPill = isSettingUp(w) ? `<span class="pill pill-muted pill-xs">Setting up…</span>` : "";
+          const createdLabels =
+            w.created_labels && w.created_labels.length
+              ? `<div class="small muted">Created labels: ${escapeHtml(w.created_labels.join(", "))}</div>`
+              : "";
+          const setupErrors = [
+            w.label_error && `Label setup failed (runner retries on its next poll): ${w.label_error}`,
+            w.clone_error && `Clone failed (runner retries when work arrives): ${w.clone_error}`,
+          ]
+            .filter(Boolean)
+            .map((msg) => `<div class="small" style="color:#fca5a5;margin-top:4px;">${escapeHtml(msg)}</div>`)
+            .join("");
           return `
             <div class="watched-item">
               <div>
                 <div class="row-gap">
                   <a class="gh-link" href="https://github.com/${escapeHtml(w.repo)}" target="_blank" rel="noopener noreferrer">${escapeHtml(w.repo)}</a>
                   ${w.test_command ? `<span class="pill pill-muted pill-xs mono">${escapeHtml(w.test_command)}</span>` : ""}
+                  ${setupPill}
                 </div>
                 <div class="small muted">Added ${escapeHtml(formatCentralTime(w.added_at || "", true) || "—")}</div>
+                ${createdLabels}
                 ${warn}
+                ${setupErrors}
               </div>
               <button class="btn btn-danger btn-sm" data-remove-repo="${escapeHtml(w.repo)}">Remove</button>
             </div>`;
         })
         .join("");
+    }
+    // Check back sooner than the 15s refresh while a new repo is still being set up
+    if (watched.some(isSettingUp) && !setupPollTimer) {
+      setupPollTimer = setTimeout(() => {
+        setupPollTimer = null;
+        loadState().catch(() => {});
+      }, 2000);
     }
 
     // Queue
@@ -486,6 +510,13 @@
     $("repoDropdown").innerHTML = `<option value="">Loading repositories…</option>`;
     const data = await apiFetch(`/api/repos${force ? "?refresh=1" : ""}`);
     allRepos = data.repos || [];
+    renderRepoDropdown();
+  }
+
+  // Update the dropdown locally instead of re-fetching the repo list
+  function markWatched(repo, watched) {
+    const hit = allRepos.find((r) => r.full_name.toLowerCase() === repo.toLowerCase());
+    if (hit) hit.watched = watched;
     renderRepoDropdown();
   }
 
@@ -582,15 +613,8 @@
       });
       renderState(res.state);
       $("repoTestCmdInput").value = "";
-      await loadRepos(false);
-      let msg = `Added ${res.repo} to watch list.`;
-      if (res.created_labels && res.created_labels.length) {
-        msg += ` Created labels: ${res.created_labels.join(", ")}.`;
-      }
-      if (res.missing_contracts && res.missing_contracts.length) {
-        msg += ` Note: missing ${res.missing_contracts.join(", ")} (issue criteria still drive the loop).`;
-      }
-      showBanner(msg, res.label_error || res.clone_error ? "warn" : "ok");
+      markWatched(res.repo, true);
+      showBanner(`Added ${res.repo} to watch list. Labels and clone are being set up in the background.`, "ok");
     } catch (err) {
       showBanner(err.message, "err");
     } finally {
@@ -606,7 +630,7 @@
     try {
       const st = await apiFetch(`/api/watched-repos/${encodeURIComponent(repo)}`, { method: "DELETE" });
       renderState(st);
-      await loadRepos(false);
+      markWatched(repo, false);
       showBanner(`Removed ${repo} from watch list (in-flight PRs still finish; nothing deleted in GitHub).`, "ok");
     } catch (err) {
       showBanner(err.message, "err");

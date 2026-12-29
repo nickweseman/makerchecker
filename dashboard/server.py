@@ -192,6 +192,9 @@ class DashboardApp:
         self._repos_cached_at: str | None = None
         self._live_quotas: dict[str, dict[str, Any]] = {}
         self._contract_warnings: dict[str, list[str]] = {}
+        # repo -> background setup progress (labels_status, clone_status, errors); only repos added since startup
+        self._repo_setup: dict[str, dict[str, Any]] = {}
+        self._last_gui: accounts.GuiStatus | None = None
 
     def _load_or_default_config(self) -> RunnerConfig:
         path = get_config_path(self.home)
@@ -207,12 +210,15 @@ class DashboardApp:
             raise ValueError("; ".join(errors))
         atomic_write_json(get_config_path(self.home), cfg.to_dict())
 
-    def get_dashboard_payload(self) -> dict[str, Any]:
+    def get_dashboard_payload(self, gui: accounts.GuiStatus | None = None) -> dict[str, Any]:
+        # Slow (starts PowerShell), so run it before taking the lock other requests wait on
+        if gui is None:
+            gui = self.gui_detector()
         with self._lock:
+            self._last_gui = gui
             cfg = self._load_or_default_config()
             st = load_state(self.home)
             active_agy = self.active_agy_getter()
-            gui = self.gui_detector()
             next_pair = choose_next_assignment(cfg, st)
 
             # Merge runner's last_seen_quotas with any dashboard-refreshed live quotas (newer wins)
@@ -235,6 +241,7 @@ class DashboardApp:
             for wr in cfg.watched_repos:
                 d = wr.to_dict()
                 d["missing_contracts"] = self._contract_warnings.get(wr.repo, [])
+                d.update(self._repo_setup.get(wr.repo) or {})
                 watched_out.append(d)
 
             return {
@@ -309,7 +316,7 @@ class DashboardApp:
             ]
             return {"repos": repos, "cached_at": self._repos_cached_at}
 
-    def add_watched_repo(self, body: dict[str, Any]) -> dict[str, Any]:
+    def add_watched_repo(self, body: dict[str, Any], wait_for_labels: bool = True) -> dict[str, Any]:
         repo = str(body.get("repo") or "").strip()
         test_command = str(body.get("test_command") or "").strip()
         if not repo or "/" not in repo:
@@ -317,49 +324,75 @@ class DashboardApp:
         if repo.lower() == SELF_REPO.lower():
             raise ValueError(f"Cannot watch '{SELF_REPO}' (system repo cannot modify itself)")
 
+        setup: dict[str, Any] = {
+            "labels_status": "running",
+            "created_labels": [],
+            "label_error": "",
+            "clone_status": "cloning",
+            "clone_error": "",
+        }
         with self._lock:
             cfg = self._load_or_default_config()
             if any(w.repo.lower() == repo.lower() for w in cfg.watched_repos):
                 raise ValueError(f"Repo '{repo}' is already watched")
+            cfg.watched_repos.append(
+                WatchedRepo(
+                    repo=repo,
+                    added_at=utc_now_iso(),
+                    confirmed_preexisting=[],
+                    test_command=test_command,
+                )
+            )
+            self._save_config(cfg)
+            self._contract_warnings.pop(repo, None)
+            self._repo_setup[repo] = setup
+            last_gui = self._last_gui
 
-        # Side effects outside config lock: ensure labels, check contracts, prepare clone
-        created_labels: list[str] = []
-        label_error = ""
+        # GitHub setup runs in the background (the network can stall for seconds) and reports through
+        # each repo's setup fields. The runner also ensures labels and clones on demand.
+        jobs = [
+            threading.Thread(target=job, args=(repo, setup), daemon=True)
+            for job in (self._setup_labels, self._setup_contracts, self._setup_clone)
+        ]
+        for job in jobs:
+            job.start()
+        if wait_for_labels:
+            for job in jobs[:2]:
+                job.join()
+
+        # The last GUI reading is display-only here and is refreshed by the page's next poll
+        state = self.get_dashboard_payload(gui=last_gui)
+        with self._lock:
+            return {
+                "repo": repo,
+                **setup,
+                "missing_contracts": self._contract_warnings.get(repo, []),
+                "state": state,
+            }
+
+    def _setup_labels(self, repo: str, setup: dict[str, Any]) -> None:
+        result: dict[str, Any] = {"labels_status": "ready"}
         try:
-            created_labels = self.gh.ensure_labels(repo)
+            result["created_labels"] = self.gh.ensure_labels(repo)
         except Exception as exc:
-            label_error = str(exc)
+            result = {"labels_status": "error", "label_error": str(exc)}
+        with self._lock:
+            setup.update(result)
 
-        missing_contracts = self.contract_checker(repo)
+    def _setup_contracts(self, repo: str, setup: dict[str, Any]) -> None:
+        missing = self.contract_checker(repo)
+        with self._lock:
+            if self._repo_setup.get(repo) is setup:  # not removed and re-added meanwhile
+                self._contract_warnings[repo] = missing
 
-        clone_error = ""
+    def _setup_clone(self, repo: str, setup: dict[str, Any]) -> None:
+        result = {"clone_status": "ready"}
         try:
             self.clone_preparer(repo, role="maker", home=self.home)
         except Exception as exc:
-            clone_error = str(exc)
-
+            result = {"clone_status": "error", "clone_error": str(exc)}
         with self._lock:
-            cfg = self._load_or_default_config()
-            if not any(w.repo.lower() == repo.lower() for w in cfg.watched_repos):
-                cfg.watched_repos.append(
-                    WatchedRepo(
-                        repo=repo,
-                        added_at=utc_now_iso(),
-                        confirmed_preexisting=[],
-                        test_command=test_command,
-                    )
-                )
-                self._save_config(cfg)
-            self._contract_warnings[repo] = missing_contracts
-
-        return {
-            "repo": repo,
-            "created_labels": created_labels,
-            "label_error": label_error,
-            "missing_contracts": missing_contracts,
-            "clone_error": clone_error,
-            "state": self.get_dashboard_payload(),
-        }
+            setup.update(result)
 
     def remove_watched_repo(self, repo: str) -> dict[str, Any]:
         with self._lock:
@@ -655,7 +688,7 @@ def make_handler(
                 elif path == "/api/quotas/refresh":
                     self._send_json(app.refresh_active_quotas())
                 elif path == "/api/watched-repos":
-                    self._send_json(app.add_watched_repo(body), status=201)
+                    self._send_json(app.add_watched_repo(body, wait_for_labels=False), status=201)
                 elif path == "/api/parked/reassign":
                     key = str(body.get("key") or "").strip()
                     if not key:

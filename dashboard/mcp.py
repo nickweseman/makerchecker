@@ -638,6 +638,8 @@ class MCPDispatcher:
                 "created_labels": res["created_labels"],
                 "label_error": res["label_error"],
                 "missing_contracts": res["missing_contracts"],
+                # Cloning continues in the background; get_status shows the final clone_status
+                "clone_status": res["clone_status"],
                 "clone_error": res["clone_error"],
             }
 

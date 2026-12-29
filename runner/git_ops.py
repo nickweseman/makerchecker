@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import stat
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 from .config import NO_WINDOW, get_repos_dir
@@ -34,25 +39,59 @@ def _git(args: list[str], cwd: Path, timeout: int = 120) -> str:
     return proc.stdout
 
 
+def _remove_tree(path: Path) -> None:
+    """Best-effort delete; git marks object files read-only, which blocks deletion on Windows."""
+
+    def _retry_writable(func, name, _exc) -> None:
+        try:
+            os.chmod(name, stat.S_IWRITE)
+            func(name)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onexc=_retry_writable)
+
+
 def ensure_clone(repo: str, role: str = "maker", home: Path | None = None) -> Path:
-    """Ensure an isolated clone exists under %USERPROFILE%\\makerchecker\\repos\\..."""
+    """Ensure an isolated clone exists under %USERPROFILE%\\makerchecker\\repos\\...
+
+    Clones into a temp sibling, then renames into place, so the dashboard's background clone and the
+    runner can never see (or work in) a half-finished clone.
+    """
     target = repo_clone_dir(repo, role=role, home=home)
-    if target.exists() and (target / ".git").exists():
+    if (target / ".git").exists():
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
-        [find_gh_exe(), "repo", "clone", repo, str(target)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-        stdin=subprocess.DEVNULL,
-        creationflags=NO_WINDOW,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"gh repo clone {repo} failed: {(proc.stderr or proc.stdout).strip()}")
-    return target
+    tmp = Path(tempfile.mkdtemp(prefix=".cloning-", dir=target.parent))
+    try:
+        work = tmp / "repo"
+        proc = subprocess.run(
+            [find_gh_exe(), "repo", "clone", repo, str(work)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            stdin=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"gh repo clone {repo} failed: {(proc.stderr or proc.stdout).strip()}")
+        for attempt in range(5):
+            if (target / ".git").exists():
+                return target  # another process finished the same clone first
+            try:
+                if target.is_dir() and not any(target.iterdir()):
+                    target.rmdir()
+                work.rename(target)
+                return target
+            except OSError as exc:  # Windows: antivirus/indexer can briefly hold new files open
+                if attempt == 4:
+                    raise RuntimeError(f"Could not move new clone into {target}: {exc}") from exc
+                time.sleep(0.5)
+        return target
+    finally:
+        _remove_tree(tmp)
 
 
 def get_dirty_files(cwd: Path) -> list[str]:

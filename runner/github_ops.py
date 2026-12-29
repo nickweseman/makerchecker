@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -67,27 +68,21 @@ class GitHubClient:
         return proc.stdout
 
     def ensure_labels(self, repo: str) -> list[str]:
-        """Auto-create the four state labels if missing. Returns list of created labels."""
+        """Auto-create missing state labels (in parallel). Returns list of created labels."""
         raw = self._run(["label", "list", "--repo", repo, "--limit", "100", "--json", "name"])
         existing = {item["name"].lower() for item in json.loads(raw or "[]")}
-        created: list[str] = []
-        for name, (color, desc) in STATE_LABELS.items():
-            if name.lower() not in existing:
-                self._run(
-                    [
-                        "label",
-                        "create",
-                        name,
-                        "--repo",
-                        repo,
-                        "--color",
-                        color,
-                        "--description",
-                        desc,
-                    ]
-                )
-                created.append(name)
-        return created
+        missing = [name for name in STATE_LABELS if name.lower() not in existing]
+        if not missing:
+            return []
+
+        def create(name: str) -> None:
+            color, desc = STATE_LABELS[name]
+            # --force: no error if the dashboard and runner create the same label at the same moment
+            self._run(["label", "create", name, "--repo", repo, "--color", color, "--description", desc, "--force"])
+
+        with ThreadPoolExecutor(max_workers=len(missing)) as pool:
+            list(pool.map(create, missing))
+        return missing
 
     def get_default_branch(self, repo: str) -> str:
         raw = self._run(["repo", "view", repo, "--json", "defaultBranchRef"])

@@ -10,7 +10,51 @@ from pathlib import Path
 from unittest import mock
 
 from runner import accounts, adapters, config, git_ops, loop, quota, state
-from runner.github_ops import QueueItem
+from runner.github_ops import GitHubClient, QueueItem
+
+
+class TestRepoSetup(unittest.TestCase):
+    def test_ensure_labels_creates_only_missing(self) -> None:
+        gh = GitHubClient()
+        calls: list[list[str]] = []
+
+        def fake_run(args: list[str], timeout: int = 30) -> str:
+            calls.append(args)
+            return '[{"name": "Needs-Maker"}, {"name": "bug"}]' if args[1] == "list" else ""
+
+        with mock.patch.object(gh, "_run", side_effect=fake_run):
+            created = gh.ensure_labels("o/r")
+        expected = [n for n in config.STATE_LABELS if n != "needs-maker"]
+        self.assertEqual(created, expected)
+        self.assertEqual(sorted(c[2] for c in calls if c[1] == "create"), sorted(expected))
+
+    def test_ensure_clone_is_atomic_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            target = git_ops.repo_clone_dir("o/r", home=home)
+            returncode = 0
+
+            def fake_clone(cmd: list[str], **_kw: object) -> mock.Mock:
+                work = Path(cmd[-1])
+                (work / ".git").mkdir(parents=True)
+                locked = work / ".git" / "obj"
+                locked.write_text("x")
+                locked.chmod(0o444)  # git object files are read-only
+                self.assertFalse(target.exists())  # never visible until complete
+                return mock.Mock(returncode=returncode, stdout="", stderr="nope")
+
+            with mock.patch.object(git_ops.subprocess, "run", side_effect=fake_clone) as run:
+                returncode = 1
+                with self.assertRaises(RuntimeError):
+                    git_ops.ensure_clone("o/r", home=home)
+                self.assertEqual(list(target.parent.iterdir()), [])
+
+                returncode = 0
+                self.assertEqual(git_ops.ensure_clone("o/r", home=home), target)
+                self.assertEqual(list(target.parent.iterdir()), [target])
+
+                git_ops.ensure_clone("o/r", home=home)  # already cloned -> no second clone
+                self.assertEqual(run.call_count, 2)
 
 
 class FakeGitHub:
