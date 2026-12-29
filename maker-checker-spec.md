@@ -160,9 +160,8 @@ watched repos automatically. No per-repo runner setup by hand.
   next cycle. On add, the system auto-creates the four state labels
   (`needs-maker` / `needs-checker` / `needs-nick` / `approved`) if missing
   and prepares a local clone (one working copy per watched repo, branch per
-  issue). Dashboard warns if the repo lacks contract files
-  (`SPEC.md` / `ACCEPTANCE.md` / `DECISIONS.md` / `STATUS.md`) but does not
-  block watching — issue acceptance criteria still drive the loop.
+  issue). Adding a repo does not check for or warn about contract files
+  (Nick, Dec 29, 2026) — issue acceptance criteria drive the loop.
 - Removing a repo stops new pickups; a PR already in flight in that repo
   finishes its loop. Removal deletes nothing in GitHub (labels, branches,
   PRs stay).
@@ -202,6 +201,8 @@ Repo contract files (from the original design): `SPEC.md` (what to build),
 `ACCEPTANCE.md` (testable criteria with IDs, written before implementation),
 `DECISIONS.md` (key decisions + who made them), `STATUS.md` (phase, verified,
 open). Spec/acceptance change only via Nick + Muse, amendments logged.
+These files are optional in a watched repo: maker and checker read whichever
+exist, and nothing creates them automatically.
 
 ## Runner (the plumbing)
 
@@ -406,3 +407,13 @@ continue — Nick's standard phase-end handoff.
 - Repo watch list: dashboard dropdown of all Nick's repos; adding a repo
   makes the loop pick it up automatically (labels auto-created, Lift Log
   first).
+
+## Approved decisions
+
+Approved changes to this spec after the original design.
+
+- 2026-12-29 (Nick): removed the dashboard warning for missing contract
+  files. Reason: it was checked only when a repo was added, was forgotten on
+  restart, and reported every file missing when GitHub was unreachable;
+  nothing depended on it, because the loop runs from issue acceptance
+  criteria.
