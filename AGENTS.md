@@ -5,18 +5,20 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-30)
 
-- **Escalation emails (2026-12-30, 92/92 tests passing): merged, NOT live.** The runner emails Nick once per `needs-nick` escalation. Off until Nick sets the environment variables and restarts the runner. See "Escalation emails" below.
-  - Verified by tests with Cloudflare mocked, and the label and comment reads against a real closed escalation. **Not verified:** a real send, and the token.
+- **Escalation emails (2026-12-30, 92/92 tests passing): switched ON since 2026-12-30 11:09 Central (`c297ce0`), delivery not yet proven.** The runner emails Nick once per `needs-nick` escalation. See "Escalation emails" below.
+  - At switch-on: the three needed Windows user variables were set, the runner was restarted with no session running, and its first poll logged `Escalation email is on` with no errors. That line means only that the settings were found; the token has not been used yet.
+  - Verified by tests with Cloudflare mocked, and the label and comment reads against a real closed escalation. **Not verified:** a real send, the token, and arrival in the inbox.
 - **Quota urgency (2026-12-30): LIVE on the laptop since 2026-12-30 09:58 Central (`b24e46a`).** See "Quota urgency" below.
   - At go-live: both tasks restarted with an empty queue, the runner polled without errors, `/api/state` ranked the live accounts as expected, public `/` and `/oauth/authorize` returned 302 and `/mcp` without a token 401.
   - Verified by tests with seeded 2026-12-30 figures and by eye in the built-in Chromium (use next, warning, stale, under-minimum and unknown states).
-  - **Not verified:** a real claim chosen by urgency, and the page in Edge.
+  - First real claims, 2026-12-30 10:50 Central: `warranty_tracker#1` and `index#1` both took the account ranked most urgent as maker, not the dashboard's choice, and Claude as checker.
+  - **Not verified:** the page in Edge.
 - **Runner throughput + quota freshness (2026-12-30): LIVE on the laptop since 2026-12-30 09:35 Central (`786dbf3`).** See "Runner state machine" and "Quota freshness" below.
   - Why: on 2026-12-29 makers held the only slot for 45-60 min while polling CI, one timed out at 3600 s waiting for simulators, and other repos queued behind them.
   - Verified by tests with fakes, by a real-git worktree test, and read-only against real Actions runs from 2026-12-29 (capacity, superseded, real failure, green). Dashboard checked in the built-in Chromium with seeded data.
   - Verified at go-live: two full polls of 19 repos with no errors, all four accounts refreshed in 36 s with the `agy` login restored, public `/` 302 and `/mcp` without a token 401.
   - `last_poll_at` is saved only when a poll ends, and the 3-minute wait starts after that, so it can look 4-5 minutes old on a healthy runner.
-  - **Not verified:** a live agent session ending in `CI_PENDING`, a live automatic re-run, and live parallel sessions on real repos. Two trivial `agy` prompts at once on the same account did work (2026-12-30).
+  - **Not verified:** a live agent session ending in `CI_PENDING`, and a live automatic re-run. Live parallel sessions worked on 2026-12-30: two makers ran at once on one agy account, `warranty_tracker` PR 2 was approved and merged and its worktrees removed, and `index` PR 2 went back to the maker with defects. Before that, two trivial `agy` prompts at once on the same account had worked.
 - **Fast repo add (2026-12-29):** adding a watched repo in the dashboard responds in about 0.05 s (was about 6 s, longer when labels had to be created).
   - The repo is saved to `config.json` first. Labels and clone then run in background threads (`DashboardApp.add_watched_repo` in `dashboard/server.py`). Progress and errors show on the repo's row (`labels_status`, `clone_status`, `label_error`, `clone_error` in `/api/state`; in memory only, lost on dashboard restart).
   - MCP `add_watched_repo` still waits for labels, because `create_task_issue` needs them. It no longer waits for the clone, and returns `clone_status`.
@@ -161,6 +163,10 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - Escalations from before email was turned on (`enabled_since`), or before the repo was added, are skipped, so turning it on sends no backlog. Turning email off clears `enabled_since`.
 - The token is removed from the runner's environment at startup, so agent sessions and repo tests do not inherit it. They run as the same Windows user, so this is not a hard barrier; the token should only have Email Sending: Edit.
 - The recipient and token are never logged. `RunnerEngine` sends nothing unless `alerts` is passed, so tests cannot send real mail on a PC where the variables are set.
+- **Changing a setting:** variables are read only at runner start. Set the Windows user variable, check that no session is running, then rerun `MakerChecker-Runner`. On 2026-12-30 the restarted task saw new user variables without signing out of Windows.
+- **Storing a token from the clipboard:** check that it looks like one first (about 53 characters, no spaces). On the first try the clipboard held other text, because something was copied after the token.
+- The dashboard does not use these settings and needs no restart for them.
+- The variables are per PC, so set them again on `home-pc` when moving there.
 - The charter reason is included when the newest comment has a paragraph saying it is outside, beyond or not within the charter. There is no separate field for it.
 
 ## Phase 0 Spike Results (2026-12-27)
@@ -194,14 +200,15 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 
 ## Where work picks up next
 
-- **Turn on escalation emails** (Nick): set the variables in README.md and restart the runner while the queue is empty. Live only once a real escalation email has reached Nick's inbox; record that here.
-- **Quota urgency** is live since 2026-12-30, but no item has been claimed with it yet. Check that the first `account_claimed` log line names the account badged "Use next" as maker. If Antigravity is open, an item that picks an agy account other than the logged-in one waits until it is closed.
+- **Prove escalation email delivery.** At the next real `needs-nick`, the log shows `escalation_email_sent` (Cloudflare accepted it) or `escalation_email_failed` with the reason. Call it live only when Nick confirms the email arrived; then record that here and in Status.
+- `index` PR 2 was waiting on 2026-12-30 for its locked account's quota (reset about 14:45 Central) to start maker round 2. It should continue by itself.
+- If Antigravity is open, an item that picks an agy account other than the logged-in one waits until it is closed.
 
-0. **Watch the new runner's first real work** (live since 2026-12-30, no real item has run on it yet): the first `CI_PENDING` item, the first automatic CI re-run, and the first two parallel sessions.
+0. **Watch the new runner's first real CI work** (live since 2026-12-30; parallel sessions are proven): the first `CI_PENDING` item and the first automatic CI re-run.
    - When deploying runner changes: queue empty, `git pull`, then right away rerun both tasks. `MAKER.md` is read from disk at each launch, so an old runner must not keep running with a new file.
    - Pre-deploy copies of state and config are in `C:\Users\nickw\makerchecker\*.pre-slots-20261230.json`; delete once the new runner is trusted.
    - `lift_log_native`'s iOS workflow was failing on `master` on 2026-12-29. Until it passes, items there that wait on it will be sent back to the maker and end in `needs-nick`.
-   - Leftovers from the build, safe to remove (everything is in `786dbf3`): worktree `.claude/worktrees/slots` and branch `feat/parallel-slots-ci-pending`, local and on GitHub. Also branch `feat/quota-urgency`, local and on GitHub (squash-merged as `b24e46a`).
+   - Leftovers from the build, safe to remove (everything is in `786dbf3`): worktree `.claude/worktrees/slots` and branch `feat/parallel-slots-ci-pending`, local and on GitHub. Also branch `feat/quota-urgency`, local and on GitHub (squash-merged as `b24e46a`). And worktree `.claude/worktrees/email` with branches `docs/email-live` (local) and `feat/needs-nick-email` (local and on GitHub), all in `master`.
 1. **Both services are already running windowless on this laptop** via Windows Scheduled Tasks (`MakerChecker-Dashboard` at `http://127.0.0.1:8895` and `MakerChecker-Runner` polling every 3 minutes). Rerunning either in Task Scheduler kills the old PID and starts a fresh instance.
 2. **Remaining Phase 6 guardrail drills & Phase 5 confirmation**:
    - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks). Since 2026-12-30 a new item only parks when every account in `agent_pool` is low.
@@ -209,6 +216,6 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
    - Confirm **Phase 5** (Muse sends summary notifications for merged PRs / `needs-nick`).
 3. **Deploy to `home-pc` & flip `makerchecker.nickweseman.com` back from `laptop` when home** (the code is ready: MCP + OAuth pushed to `master` in `e7f719e` on 2026-12-29, 23/23 tests passing):
    - AI clients must reconnect after the move, because credentials and `oauth_store.json` are per PC: OAuth clients need approving again, and bearer clients need the new token unless the existing hash is copied over.
-   - Pull `nickweseman/makerchecker` on `home-pc`, ensure standalone `gh` is installed & authenticated, run `python -m dashboard --mint-token` (or store the same bearer hash in Windows Credential Manager `makerchecker:mcp-bearer-hash`), and run `.\scripts\install_tasks.ps1 -StartNow`.
+   - Pull `nickweseman/makerchecker` on `home-pc`, ensure standalone `gh` is installed & authenticated, run `python -m dashboard --mint-token` (or store the same bearer hash in Windows Credential Manager `makerchecker:mcp-bearer-hash`), set the escalation email variables (README.md), and run `.\scripts\install_tasks.ps1 -StartNow`.
    - **Flip Cloudflare DNS CNAME** for `makerchecker.nickweseman.com` (record `5ed4519069965135f406f85a7cd44d46`, zone `9b4f2d65d81f9c86706bc0f86b712cdf`) back from `laptop` (`416362f3-05e6-4540-bebe-98b289f4e569.cfargotunnel.com`) to **`home-pc`** (`5c0c4590-dbc0-450e-a1e8-2f944e552d1b.cfargotunnel.com`, proxied) — the `home-pc` tunnel ingress rule is already in place.
    - Optionally remove the temporary `makerchecker.nickweseman.com` ingress rule from the `laptop` tunnel (`416362f3-05e6-4540-bebe-98b289f4e569`) and verify `https://makerchecker.nickweseman.com/mcp` (401 with `resource_metadata`), `/.well-known/oauth-protected-resource` (200), `/oauth/authorize` (302 Access login), and root `/` (302 Access login).
