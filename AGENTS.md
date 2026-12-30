@@ -5,7 +5,8 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-30)
 
-- **Quota urgency (2026-12-30, 76/76 tests passing): built, NOT deployed.** On branch `feat/quota-urgency`; merging and deploying are Nick's call. See "Quota urgency" below.
+- **Quota urgency (2026-12-30, 76/76 tests passing): LIVE on the laptop since 2026-12-30 09:58 Central (`b24e46a`).** See "Quota urgency" below.
+  - At go-live: both tasks restarted with an empty queue, the runner polled without errors, `/api/state` ranked the live accounts as expected, public `/` and `/oauth/authorize` returned 302 and `/mcp` without a token 401.
   - Verified by tests with seeded 2026-12-30 figures and by eye in the built-in Chromium (use next, warning, stale, under-minimum and unknown states).
   - **Not verified:** a real claim chosen by urgency, and the page in Edge.
 - **Runner throughput + quota freshness (2026-12-30): LIVE on the laptop since 2026-12-30 09:35 Central (`786dbf3`).** See "Runner state machine" and "Quota freshness" below.
@@ -176,7 +177,7 @@ Code: `runner/urgency.py`, used by both the runner and the dashboard.
 
 ## Where work picks up next
 
-- **Quota urgency:** after merge, deploy by the steps in item 0 and rerun **both** tasks (the runner for claims, the dashboard for its display). Then check that the first `account_claimed` log line names the account badged "Use next".
+- **Quota urgency** is live since 2026-12-30, but no item has been claimed with it yet. Check that the first `account_claimed` log line names the account badged "Use next".
 
 0. **Watch the new runner's first real work** (live since 2026-12-30, no real item has run on it yet): the first `CI_PENDING` item, the first automatic CI re-run, and the first two parallel sessions.
    - When deploying runner changes: queue empty, `git pull`, then right away rerun both tasks. `MAKER.md` is read from disk at each launch, so an old runner must not keep running with a new file.
