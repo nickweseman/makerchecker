@@ -352,5 +352,25 @@ class GitHubClient:
     def rerun_failed_jobs(self, repo: str, run_id: int) -> None:
         self._run(["run", "rerun", str(run_id), "--repo", repo, "--failed"])
 
-    def squash_merge(self, repo: str, pr_number: int) -> None:
-        self._run(["pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"])
+    # --- merge gate ---
+
+    def list_check_runs(self, repo: str, sha: str) -> list[dict[str, Any]]:
+        """Every check run on a commit (Actions jobs and other apps), newest attempt of each."""
+        runs: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            raw = self._run(["api", f"repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page=100&page={page}"])
+            batch = list(json.loads(raw).get("check_runs") or [])
+            runs += batch
+            if len(batch) < 100:
+                return runs
+            page += 1
+
+    def has_active_workflows(self, repo: str) -> bool:
+        raw = self._run(["api", f"repos/{repo}/actions/workflows?per_page=100"])
+        return any(w.get("state") == "active" for w in json.loads(raw).get("workflows") or [])
+
+    def squash_merge(self, repo: str, pr_number: int, head_sha: str = "") -> None:
+        """Merge; with `head_sha`, GitHub refuses if the branch has moved past the commit we checked."""
+        pin = ["--match-head-commit", head_sha] if head_sha else []
+        self._run(["pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch", *pin])

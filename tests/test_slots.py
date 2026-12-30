@@ -46,13 +46,16 @@ class StatefulGitHub:
         self.annotations: dict[int, list[str]] = {}
         self.logs: dict[int, str] = {}
         self.reruns: list[int] = []
+        self.checks: list[dict] = []
+        self.has_ci = False
+        self.merge_pins: list[str] = []
         self.clock = 0
 
     def add(self, repo: str, number: int, kind: str, *labels: str, branch: str = "", body: str = "A1: works") -> None:
         self.clock += 1
         self.items[(repo, number)] = {
             "number": number, "kind": kind, "title": f"T{number}", "body": body, "state": "OPEN", "labels": set(labels),
-            "headRefName": branch, "mergeable": "MERGEABLE", "at": f"2026-12-30T00:00:{self.clock:02d}Z",
+            "headRefName": branch, "headRefOid": SHA, "mergeable": "MERGEABLE", "at": f"2026-12-30T00:00:{self.clock:02d}Z",
         }
 
     def labels(self, repo: str, number: int) -> set[str]:
@@ -102,7 +105,14 @@ class StatefulGitHub:
     def comment(self, repo: str, kind: str, number: int, body: str) -> None:
         self.comments.append((repo, number, body))
 
-    def squash_merge(self, repo: str, number: int) -> None:
+    def list_check_runs(self, repo: str, sha: str) -> list[dict]:
+        return self.checks
+
+    def has_active_workflows(self, repo: str) -> bool:
+        return self.has_ci
+
+    def squash_merge(self, repo: str, number: int, head_sha: str = "") -> None:
+        self.merge_pins.append(head_sha)
         self.merged.append((repo, number))
         self.items[(repo, number)]["state"] = "MERGED"
 
@@ -465,7 +475,9 @@ class TestAccountPool(EngineCase):
         self.assertNotIn("claude", pair.values())
         self.assertNotEqual(pair["maker"], pair["checker"])
 
-    def test_locked_pair_waits_instead_of_rotating(self) -> None:
+    def test_locked_pair_parks_only_when_every_agy_account_is_low(self) -> None:
+        for agent in (AGY1, AGY2, AGY3):
+            self.low_quota(agent)
         self.gh.add(A, 2, "pr", "needs-maker", branch="mc/issue-1", body="Closes #1")
         self.eng.state["item_history"][f"{A}#1"] = {"locked_assignment": {"maker": "claude", "checker": AGY1}}
         self.low_quota("claude")
@@ -485,11 +497,16 @@ class TestAccountPool(EngineCase):
         self.assertEqual(len(self.gh.comments), 1)
         self.assertNotIn("@", self.gh.comments[0][2])
 
-    def test_unreadable_quota_is_not_a_reason_to_rotate(self) -> None:
-        self.low["claude"] = quota.QuotaCheckResult("claude", False, error="network down")
+    def test_unreadable_quota_moves_on_and_parks_only_when_nothing_is_readable(self) -> None:
+        down = quota.QuotaCheckResult("x", False, error="network down")
+        self.low = dict.fromkeys(config.VALID_AGENTS, down)
         self.gh.add(A, 1, "issue", "needs-maker")
-        self.tick()
+        st = self.tick()
         self.assertEqual(self.sessions, [])
+        self.assertIn("could not be checked", st["parked"][f"{A}#1"]["reason"])
+        self.low = {"claude": down}
+        self.tick()
+        self.assertTrue(self.sessions[0][0].startswith("agy:"))
 
     def test_same_agy_account_shares_login_and_different_account_waits(self) -> None:
         self.write_config(maker=AGY2, checker="claude")
