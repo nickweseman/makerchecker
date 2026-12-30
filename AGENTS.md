@@ -7,7 +7,7 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 - **Runner gaps closed (2026-12-30, 121/121 tests passing): LIVE on the laptop since 2026-12-30 11:54 Central (`c8003ed`).** Account rotation, CI merge gate, self-update, maker Cloudflare login, local secrets store, "live or NEEDS-NICK" contract. See "Merge gate", "Self-update", "Maker Cloudflare login" and "Local secrets store" below.
   - Verified by tests with fakes and real git repos, and by running the gate read-only on real merged PRs: it would have blocked `lift_log_native` PRs 2, 6 and 8 (failed simulator jobs) and allowed the `lift_log` PRs. Self-update verified live on 2026-12-30 11:55 Central: a push to `master` restarted the idle runner by itself (`c8003ed` to `af6d281`).
-  - **Not verified:** a live rotation and a live blocked merge. The maker login works since 2026-12-30 12:18 Central: with a maker's environment, `whoami`, `d1 list`, `pages project list` and the `warranty_tracker` inbox dry run all succeed, and checkers do not get the token.
+  - **Not verified:** a live rotation and a live blocked merge. The maker login works: on 2026-12-30 12:22 Central three real maker sessions ran `wrangler whoami` logged in, and with a maker's environment `whoami`, `d1 list`, `pages project list` and the `warranty_tracker` inbox dry run all succeed, and checkers do not get the token.
 - **Escalation emails (2026-12-30): switched ON since 2026-12-30 11:09 Central (`c297ce0`), Cloudflare accepts the sends (first ones 2026-12-30 11:49 Central); arrival not confirmed by Nick yet.** The runner emails Nick once per `needs-nick` escalation. See "Escalation emails" below.
   - At switch-on: the three needed Windows user variables were set, the runner was restarted with no session running, and its first poll logged `Escalation email is on` with no errors.
   - Verified by tests with Cloudflare mocked, and the label and comment reads against a real closed escalation. Real sends were accepted by Cloudflare on 2026-12-30. **Not verified:** arrival in the inbox.
@@ -159,6 +159,8 @@ Code: `runner/selfupdate.py`, `update_if_idle` in `runner/loop.py`.
 - **Why makers had none (`warranty_tracker#1`, 2026-12-30):** this laptop never had a wrangler login. No token file exists, none of the 110 wrangler logs since 2026-12-23 shows a login, and no `CLOUDFLARE_API_TOKEN` was set. The maker's own `whoami` log (10:51 Central) shows it ran as the same Windows user with the same profile. The runner strips nothing for agy, and only `ANTHROPIC_API_KEY` for Claude. Earlier deploys went through the Cloudflare connector or dashboard, which makers do not have.
 - The runner gives maker sessions `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` from the store's `maker-cloudflare` entry, read at each launch. Checkers and repo tests do not get them. All run as the same Windows user, so this limits accidents; it is not a hard barrier.
 - **Token `maker-deploy`:** this account only; Workers Scripts Edit, D1 Edit, Cloudflare Pages Edit, Account Settings Read. No zone, DNS, Access or token permissions. To stop makers at once, delete it in Cloudflare.
+- **The same token is in more than one place.** Its value is also a Production variable on the `home`, `murdoku` and `repair-tracker` Pages projects (Nick's D1 migration decision, 2026-12-30), and in those apps' store files. After rotating it: `secrets set` it again for `maker-cloudflare`, `home`, `murdoku` and `repair-tracker`, then `secrets put <app> CLOUDFLARE_API_TOKEN --pages` for the three apps.
+- **Known exposure:** Pages also gives Production variables to the running app, so those three apps hold a token that can edit every Worker, D1 database and Pages project. A separate token with only D1 Edit would be safer. Only Nick can create it; suggested 2026-12-30, not decided.
 - The `workers-builds` token lives only inside Workers Builds. It is separate on purpose, so either can be revoked alone.
 
 ## Local secrets store (since 2026-12-30)
@@ -169,6 +171,18 @@ Code: `runner/selfupdate.py`, `update_if_idle` in `runner/loop.py`.
 - `python -m runner secrets set <app> <NAME>`: stores the clipboard, then clears it.
 - `python -m runner secrets put <app> <NAME>... [--pages]`: sets stored values in Cloudflare through wrangler.
 - Per PC: fill it again on `home-pc`. Hashes and signing keys are not kept, because each app's mint command makes new ones.
+
+## Automatic deploys in the watched repos (since 2026-12-30)
+
+Nick's rule: a push to `master` is the whole deploy. No GitHub Actions deploys. Each repo's own `AGENTS.md` has its details.
+
+- **Pages:** all 10 projects deploy from `master` on push.
+- **Standalone Workers**, connected through Cloudflare Workers Builds (branch `master`, no previews), each proven by a build that a push started: `warranty-tracker-inbox` and `warranty-tracker-alerts` (`warranty_tracker`), `index-watchdog` (`index`), `tv-quest-question-generator` (`android_tv`). A scan of the repos on 2026-12-30 found no others.
+- **D1 migrations:** `warranty_tracker`'s Workers builds apply them first and do not deploy if they fail (`scripts/deploy-worker.mjs`). Its Pages build does not wait for them. `home`, `murdoku` and `repair_tracker` still migrate by hand until their issue 1 is merged.
+- **Workers Builds token:** `workers-builds`, a user token. Cloudflare's default build token cannot edit D1, and Builds does not accept account tokens.
+- **`index-watchdog`:** failed every run until `CF_API_TOKEN` was set. Runs at 12:21 and 12:26 Central on 2026-12-30 were `ok` (17 hosts, 16 up, 0 down, `murdoku` not monitorable). Runs fire one minute after each 5-minute mark. A real alert email is not proven yet.
+- **`warranty-tracker-inbox`:** the confirmation-email code is live. The email is not proven until Nick's test capture.
+- **Gotcha:** the Cloudflare connector cannot read a user token's permissions. Test a token with wrangler instead.
 
 ## Quota freshness (since 2026-12-30)
 
@@ -240,8 +254,9 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 
 ## Where work picks up next
 
-- **Requeued on 2026-12-30 after the maker login was stored:** `home#1`, `murdoku#1`, `repair_tracker#1` and `index#3`. Nick's decision for the first three: D1 migrations run inside the Pages build when `CF_PAGES_BRANCH=master`, with the token and account ID as Production variables, and no GitHub Actions deploy path. Both values are in the secrets store for those apps.
+- **In progress at 2026-12-30 12:30 Central** (check the labels for the current state): makers running on `home#1` (PR 2 open), `murdoku#1` and `repair_tracker#1`, and `index#3` queued. After each of the first three merges, check in its Pages build log that the migration step ran. Nick's decision for the first three: D1 migrations run inside the Pages build when `CF_PAGES_BRANCH=master`, with the token and account ID as Production variables, and no GitHub Actions deploy path. Both values are in the secrets store for those apps.
 - **`maker-deploy` cannot read Workers logs or KV, or edit DNS.** An item that needs those (`index#3` A5 may) ends in `needs-nick` unless a synthetic test is accepted.
+- **Waiting on Nick:** a warranty test capture (proves the confirmation email), and whether to use a D1-only token for the three Pages apps (see "Maker Cloudflare login").
 - **Confirm escalation email arrival:** Cloudflare accepted the 2026-12-30 sends (`escalation_email_sent`). Call it working only when Nick says they are in the inbox.
 - If Antigravity is open, an item that picks an agy account other than the logged-in one waits until it is closed.
 
@@ -249,7 +264,8 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
    - Runner changes deploy themselves once the self-updating runner is live. By hand: queue empty, `git pull`, then right away rerun both tasks. `MAKER.md` is read from disk at each launch, so an old runner must not keep running with a new file.
    - Pre-deploy copies of state and config are in `C:\Users\nickw\makerchecker\*.pre-slots-20261230.json`; delete once the new runner is trusted.
    - `lift_log_native`'s iOS workflow was failing on `master` on 2026-12-29. Until it passes, items there that wait on it will be sent back to the maker and end in `needs-nick`.
-   - Leftovers from the build, safe to remove (everything is in `786dbf3`): worktree `.claude/worktrees/slots` and branch `feat/parallel-slots-ci-pending`, local and on GitHub. Also branch `feat/quota-urgency`, local and on GitHub (squash-merged as `b24e46a`). And worktree `.claude/worktrees/email` with branches `docs/email-live` (local) and `feat/needs-nick-email` (local and on GitHub), all in `master`.
+   - Leftovers from the build, safe to remove (everything is in `786dbf3`): worktree `.claude/worktrees/slots` and branch `feat/parallel-slots-ci-pending`, local and on GitHub. Also branch `feat/quota-urgency`, local and on GitHub (squash-merged as `b24e46a`). And worktree `.claude/worktrees/email` with branches `docs/email-live` (local) and `feat/needs-nick-email` (local and on GitHub), all in `master`. And worktree `.claude/worktrees/ops` with branches `docs/runner-ops-live` and `docs/token-live` (local) and `feat/runner-ops` (local and on GitHub, squash-merged as `c8003ed`).
+   - Worktrees kept from the first, unauthenticated round of `android_tv#1` (closed by hand): `worktrees\nickweseman__android_tv\` in the runner's home folder.
 1. **Both services are already running windowless on this laptop** via Windows Scheduled Tasks (`MakerChecker-Dashboard` at `http://127.0.0.1:8895` and `MakerChecker-Runner` polling every 3 minutes). Rerunning either in Task Scheduler kills the old PID and starts a fresh instance.
 2. **Remaining Phase 6 guardrail drills & Phase 5 confirmation**:
    - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks). Since 2026-12-30 an item only parks when no agy account can start.
@@ -257,6 +273,6 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
    - Confirm **Phase 5** (Muse sends summary notifications for merged PRs / `needs-nick`).
 3. **Deploy to `home-pc` & flip `makerchecker.nickweseman.com` back from `laptop` when home** (the code is ready: MCP + OAuth pushed to `master` in `e7f719e` on 2026-12-29, 23/23 tests passing):
    - AI clients must reconnect after the move, because credentials and `oauth_store.json` are per PC: OAuth clients need approving again, and bearer clients need the new token unless the existing hash is copied over.
-   - Pull `nickweseman/makerchecker` on `home-pc`, ensure standalone `gh` is installed & authenticated, run `python -m dashboard --mint-token` (or store the same bearer hash in Windows Credential Manager `makerchecker:mcp-bearer-hash`), set the escalation email variables (README.md), and run `.\scripts\install_tasks.ps1 -StartNow`.
+   - Pull `nickweseman/makerchecker` on `home-pc`, ensure standalone `gh` is installed & authenticated, run `python -m dashboard --mint-token` (or store the same bearer hash in Windows Credential Manager `makerchecker:mcp-bearer-hash`), set the escalation email variables (README.md), fill the secrets store ("Local secrets store"), and run `.\scripts\install_tasks.ps1 -StartNow`.
    - **Flip Cloudflare DNS CNAME** for `makerchecker.nickweseman.com` (record `5ed4519069965135f406f85a7cd44d46`, zone `9b4f2d65d81f9c86706bc0f86b712cdf`) back from `laptop` (`416362f3-05e6-4540-bebe-98b289f4e569.cfargotunnel.com`) to **`home-pc`** (`5c0c4590-dbc0-450e-a1e8-2f944e552d1b.cfargotunnel.com`, proxied) — the `home-pc` tunnel ingress rule is already in place.
    - Optionally remove the temporary `makerchecker.nickweseman.com` ingress rule from the `laptop` tunnel (`416362f3-05e6-4540-bebe-98b289f4e569`) and verify `https://makerchecker.nickweseman.com/mcp` (401 with `resource_metadata`), `/.well-known/oauth-protected-resource` (200), `/oauth/authorize` (302 Access login), and root `/` (302 Access login).
