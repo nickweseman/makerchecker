@@ -1,0 +1,585 @@
+"""Acceptance tests for parallel slots, the CI watcher, and per-item worktrees."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from runner import accounts, adapters, ci, config, git_ops, loop, quota, state
+from runner.github_ops import QueueItem
+
+A, B, C = "o/alpha", "o/beta", "o/gamma"
+AGY1, AGY2, AGY3 = config.VALID_AGENTS[1:]
+SHA = "a" * 40
+NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
+SUPERSEDED = "Canceling since a higher priority waiting request for ios-refs/pull/6/merge exists"
+
+
+def run_json(run_id: int, status: str = "completed", conclusion: str | None = "success", attempt: int = 1, **kw) -> dict:
+    return {"id": run_id, "name": "iOS", "status": status, "conclusion": conclusion, "run_attempt": attempt,
+            "workflow_id": 7, "head_sha": SHA, "head_branch": "mc/issue-1", "event": "pull_request",
+            "html_url": f"https://example.test/runs/{run_id}", **kw}
+
+
+def job_json(job_id: int, name: str, conclusion: str, steps: list[tuple[str, str]] = ()) -> dict:
+    return {"id": job_id, "name": name, "conclusion": conclusion, "html_url": f"https://example.test/jobs/{job_id}",
+            "steps": [{"name": n, "conclusion": c} for n, c in steps]}
+
+
+class StatefulGitHub:
+    """In-memory GitHub whose labels really move, so whole flows can be driven through polls."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.items: dict[tuple[str, int], dict] = {}
+        self.comments: list[tuple[str, int, str]] = []
+        self.merged: list[tuple[str, int]] = []
+        self.runs: dict[int, dict] = {}
+        self.jobs: dict[int, list[dict]] = {}
+        self.annotations: dict[int, list[str]] = {}
+        self.logs: dict[int, str] = {}
+        self.reruns: list[int] = []
+        self.clock = 0
+
+    def add(self, repo: str, number: int, kind: str, *labels: str, branch: str = "", body: str = "A1: works") -> None:
+        self.clock += 1
+        self.items[(repo, number)] = {
+            "number": number, "kind": kind, "title": f"T{number}", "body": body, "state": "OPEN", "labels": set(labels),
+            "headRefName": branch, "mergeable": "MERGEABLE", "at": f"2026-12-30T00:00:{self.clock:02d}Z",
+        }
+
+    def labels(self, repo: str, number: int) -> set[str]:
+        return self.items[(repo, number)]["labels"]
+
+    def _view(self, repo: str, number: int) -> dict:
+        it = self.items[(repo, number)]
+        return {**it, "labels": [{"name": l} for l in it["labels"]],
+                "comments": [{"body": b} for r, n, b in self.comments if (r, n) == (repo, number)]}
+
+    get_issue = get_pr = _view
+
+    def ensure_labels(self, repo: str) -> list[str]:
+        return []
+
+    def get_default_branch(self, repo: str) -> str:
+        return "master"
+
+    def list_actionable_items(self, repo: str) -> list[QueueItem]:
+        out = []
+        with self.lock:
+            for (r, n), it in self.items.items():
+                action = next((l for l in ("approved", "needs-checker", "needs-maker") if l in it["labels"]), None)
+                if r == repo and it["state"] == "OPEN" and action and "needs-nick" not in it["labels"]:
+                    out.append(QueueItem(r, it["kind"], n, it["title"], it["body"], sorted(it["labels"]), action,
+                                         it["at"], it["headRefName"]))
+        return out
+
+    def find_open_pr_for_branch(self, repo: str, branch: str) -> dict | None:
+        for (r, n), it in list(self.items.items()):
+            if r == repo and it["kind"] == "pr" and it["headRefName"] == branch and it["state"] == "OPEN":
+                return self._view(r, n)
+        return None
+
+    def add_label(self, repo: str, kind: str, number: int, label: str) -> None:
+        with self.lock:
+            self.labels(repo, number).add(label)
+
+    def remove_label(self, repo: str, kind: str, number: int, label: str) -> None:
+        with self.lock:
+            self.labels(repo, number).discard(label)
+
+    def flip_label(self, repo: str, kind: str, number: int, old: str, new: str) -> None:
+        self.remove_label(repo, kind, number, old)
+        self.add_label(repo, kind, number, new)
+
+    def comment(self, repo: str, kind: str, number: int, body: str) -> None:
+        self.comments.append((repo, number, body))
+
+    def squash_merge(self, repo: str, number: int) -> None:
+        self.merged.append((repo, number))
+        self.items[(repo, number)]["state"] = "MERGED"
+
+    def get_branch_sha(self, repo: str, branch: str) -> str:
+        return SHA
+
+    def get_run(self, repo: str, run_id: int) -> dict | None:
+        return self.runs.get(run_id)
+
+    def list_runs_for_sha(self, repo: str, sha: str) -> list[dict]:
+        return sorted((r for r in self.runs.values() if r["head_sha"] == sha), key=lambda r: -r["id"])
+
+    def get_run_jobs(self, repo: str, run_id: int) -> list[dict]:
+        return self.jobs.get(run_id, [])
+
+    def get_job_annotations(self, repo: str, job_id: int) -> list[str]:
+        return self.annotations.get(job_id, [])
+
+    def get_job_log(self, repo: str, job_id: int) -> str:
+        return self.logs.get(job_id, "")
+
+    def rerun_failed_jobs(self, repo: str, run_id: int) -> None:
+        self.reruns.append(run_id)
+
+
+class EngineCase(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.gh = StatefulGitHub()
+        self.sessions: list[tuple[str, str, str]] = []  # (agent, role, repo)
+        self.prompts: list[str] = []
+        self.reply = {"maker": "MAKER_STATUS: READY", "checker": "VERDICT: APPROVED"}
+        self.hold: dict[str, threading.Event] = {}  # repo -> its agent blocks until set
+        self.running: dict[str, int] = {}
+        self.max_running: dict[str, int] = {}
+        self.max_total = 0
+        self.lock = threading.Lock()
+        self.low: dict[str, quota.QuotaCheckResult] = {}
+        self.quota_calls: list[tuple[str, bool]] = []
+        self.active = AGY1.split(":")[1]
+        self.gui = False
+        self.write_config()
+        for name, value in {
+            "prepare_maker_worktree": lambda repo, *a, **k: (self.home, None),
+            "prepare_checker_checkout": lambda *a, **k: self.home,
+            "enforce_checker_readonly": lambda cwd: [],
+        }.items():
+            p = mock.patch.object(git_ops, name, side_effect=value)
+            setattr(self, name, p.start())
+            self.addCleanup(p.stop)
+        self.eng = self.make_engine()
+        self.addCleanup(self.release_all)
+
+    def release_all(self) -> None:
+        for e in self.hold.values():
+            e.set()
+        self.eng.wait_for_slots()
+
+    def write_config(self, **kw) -> None:
+        cfg = config.RunnerConfig(
+            **{"maker": "claude", "checker": AGY1, "quota_refresh_minutes": 0,
+               "watched_repos": [config.WatchedRepo(repo=r) for r in (A, B, C)], **kw}
+        )
+        self.assertEqual(cfg.validate(), [])
+        config.atomic_write_json(config.get_config_path(self.home), cfg.to_dict())
+
+    def check_quota(self, agent: str, allow_switch: bool) -> quota.QuotaCheckResult:
+        self.quota_calls.append((agent, allow_switch))
+        return self.low.get(agent) or quota.QuotaCheckResult(agent, True, windows=[quota.QuotaWindow("5h", 90.0)])
+
+    def switch(self, email: str) -> str:
+        previous, self.active = self.active, email
+        return previous
+
+    def restore(self, email: str | None) -> bool:
+        self.active = email
+        return True
+
+    def agent(self, agent, role, prompt, cwd, timeout, on_pid) -> adapters.AgentRunResult:
+        repo = next(r for r in (A, B, C) if f"`{r}`" in prompt)
+        with self.lock:
+            self.sessions.append((agent, role, repo))
+            self.prompts.append(prompt)
+            self.running[repo] = self.running.get(repo, 0) + 1
+            self.max_running[repo] = max(self.max_running.get(repo, 0), self.running[repo])
+            self.max_total = max(self.max_total, sum(self.running.values()))
+        on_pid(os.getpid())
+        if repo in self.hold:
+            self.hold[repo].wait(10)
+        with self.lock:
+            self.running[repo] -= 1
+        return adapters.AgentRunResult(True, agent, role, self.reply[role], 0)
+
+    def make_engine(self) -> loop.RunnerEngine:
+        return loop.RunnerEngine(
+            home=self.home, gh=self.gh, quota_checker=self.check_quota, agent_runner=self.agent,
+            gui_detector=lambda: accounts.GuiStatus(self.gui, int(self.gui), [], 0),
+            active_agy_getter=lambda: self.active, agy_switcher=self.switch, agy_restorer=self.restore,
+        )
+
+    def tick(self) -> dict:
+        """One poll, then wait for sessions that are not being held."""
+        self.eng.tick()
+        self.settle()
+        return self.eng.state
+
+    def settle(self) -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with self.eng._lock:
+                blocked = [e for e in self.eng.state["slots"].values()
+                           if e["repo"] in self.hold and not self.hold[e["repo"]].is_set() and e.get("pid")]
+                busy = len(self.eng._threads) - len(blocked)
+            if not busy:
+                return
+            time.sleep(0.005)
+        self.fail("sessions did not settle")
+
+    def held(self, *repos: str) -> None:
+        for r in repos:
+            self.hold[r] = threading.Event()
+
+    def events(self, name: str) -> list[dict]:
+        return [e for e in self.eng.logger.tail if e["event"] == name]
+
+    def start_ci_wait(self, *labels: str, run_id: int = 1000001) -> None:
+        """Maker finishes issue 1 in repo A with an open PR 2 and exits CI_PENDING."""
+        self.gh.add(A, 1, "issue", "needs-maker", *labels)
+        self.gh.add(A, 2, "pr", branch="mc/issue-1", body="Closes #1")
+        self.reply["maker"] = f"done\nCI_BRANCH: mc/issue-1\nCI_PR: 2\nCI_RUNS: {run_id}\nMAKER_STATUS: CI_PENDING"
+        self.tick()
+
+
+class TestCiPending(EngineCase):
+    def test_a1_ci_wait_frees_slot_and_other_repo_starts(self) -> None:
+        self.write_config(max_slots=1)
+        self.gh.runs[1000001] = run_json(1000001, "in_progress", None)
+        self.gh.add(B, 5, "issue", "needs-maker")
+        self.gh.items[(B, 5)]["at"] = "2026-12-30T01:00:00Z"  # labeled later, so A goes first
+        self.start_ci_wait()
+        st = self.eng.state
+        self.assertEqual([s[2] for s in self.sessions], [A])
+        self.assertEqual(st["slots"], {})
+        self.assertEqual(st["ci_pending"][f"{A}#1"]["reported_run_ids"], [1000001])
+
+        self.held(B)
+        st = self.tick()  # the very next poll, with A's CI still running
+        self.assertEqual([s[2] for s in self.sessions], [A, B])
+        self.assertEqual(st["ci_pending"][f"{A}#1"]["runs"][0]["outcome"], "pending")
+        self.assertEqual([e["repo"] for e in st["slots"].values()], [B])
+        self.assertEqual(self.gh.labels(A, 1), {"needs-maker"})  # labels unchanged while waiting
+        order = [e["event"] for e in self.eng.logger.tail if e["event"] in ("maker_start", "ci_pending")]
+        self.assertEqual(order[:3], ["maker_start", "ci_pending", "maker_start"])
+
+    def test_green_ci_goes_to_checker_then_merges(self) -> None:
+        self.gh.runs[1000001] = run_json(1000001)
+        self.start_ci_wait()
+        st = self.tick()  # green
+        self.assertEqual(st["ci_pending"], {})
+        self.assertEqual(self.gh.labels(A, 1), set())
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+        self.tick()  # checker approves
+        self.assertEqual(self.gh.labels(A, 2), {"approved"})
+        self.tick()  # merge
+        self.assertEqual(self.gh.merged, [(A, 2)])
+        self.assertEqual([s[1] for s in self.sessions], ["maker", "checker"])
+
+    def test_a2_capacity_cancellation_reruns_three_times_then_needs_nick(self) -> None:
+        self.start_ci_wait()
+        self.gh.jobs[1000001] = [job_json(11, "phone-simulator", "cancelled"), job_json(12, "ipa", "success", [("Build", "success")])]
+        self.gh.annotations[11] = [NOT_ACQUIRED]
+        for attempt in (1, 2, 3):
+            self.gh.runs[1000001] = run_json(1000001, conclusion="cancelled", attempt=attempt)
+            self.tick()
+            self.tick()  # same attempt still showing: must not re-run twice
+            self.assertEqual(len(self.gh.reruns), attempt)
+            self.assertEqual(self.gh.labels(A, 1), {"needs-maker"})
+        self.gh.runs[1000001] = run_json(1000001, conclusion="cancelled", attempt=4)
+        st = self.tick()
+        self.assertEqual(self.gh.reruns, [1000001] * 3)
+        self.assertEqual(self.gh.labels(A, 1), {"needs-nick"})
+        self.assertEqual(st["ci_pending"], {})
+        evidence = self.gh.comments[-1][2]
+        self.assertIn(NOT_ACQUIRED, evidence)
+        self.assertIn("attempt 4", evidence)
+        self.assertEqual(len(self.sessions), 1)  # no agent session beyond the original maker
+
+    def test_a3_real_failure_requeues_maker_with_step_and_log(self) -> None:
+        self.gh.runs[1000001] = run_json(1000001, conclusion="failure")
+        self.gh.jobs[1000001] = [
+            job_json(21, "phone-simulator", "failure", [("Set up job", "success"), ("Phone tests", "failure")]),
+            job_json(22, "watch-simulator", "cancelled"),  # capacity in the same run: the real failure wins
+        ]
+        self.gh.annotations[22] = [NOT_ACQUIRED]
+        self.gh.logs[21] = (
+            "2026-12-30T00:50:09.10Z \x1b[31mXCTAssertEqual failed: 3 is not 4\x1b[0m\n"
+            "2026-12-30T00:50:10.14Z ##[error]Process completed with exit code 1.\n"
+            "2026-12-30T00:50:11.00Z Cleaning up orphan processes\n"
+        )
+        self.start_ci_wait()
+        self.tick()
+        self.assertEqual(self.gh.reruns, [])
+        self.assertEqual([s[1] for s in self.sessions], ["maker", "maker"])
+        comment = next(c for c in self.gh.comments if c[:2] == (A, 2))[2]
+        for text in (self.prompts[1], comment):
+            self.assertIn("phone-simulator", text)
+            self.assertIn("Phone tests", text)
+            self.assertIn("XCTAssertEqual failed: 3 is not 4\n##[error]Process completed", text)
+            self.assertNotIn("Cleaning up orphan", text)
+        self.assertIn("- **Existing PR:** `#2`", self.prompts[1])
+        self.assertTrue(self.prepare_maker_worktree.call_args.kwargs["resume"])  # keeps the pushed work
+
+    def test_repeated_ci_failures_escalate(self) -> None:
+        self.write_config(max_ci_fix_rounds=2)
+        self.gh.runs[1000001] = run_json(1000001, conclusion="failure")
+        self.gh.jobs[1000001] = [job_json(21, "tests", "failure", [("Run", "failure")])]
+        self.start_ci_wait()
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.sessions), 2)
+        self.assertEqual(self.gh.labels(A, 1), {"needs-nick"})
+
+    def test_a6_restart_resumes_watching(self) -> None:
+        self.gh.runs[1000001] = run_json(1000001, "in_progress", None)
+        self.start_ci_wait()
+        self.tick()
+        self.eng = self.make_engine()  # new process: only state.json carries over
+        self.assertIn(f"{A}#1", self.eng.state["ci_pending"])
+        self.tick()
+        self.assertEqual(len(self.sessions), 1)  # not relaunched
+        self.gh.runs[1000001] = run_json(1000001)
+        self.tick()
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+
+    def test_fast_lane_after_green_ci_runs_tests_and_skips_checker(self) -> None:
+        self.write_config(watched_repos=[config.WatchedRepo(repo=A, test_command="run-tests")])
+        self.gh.runs[1000001] = run_json(1000001)
+        self.start_ci_wait("fast-lane")
+        with mock.patch.object(git_ops, "run_test_command", return_value=(True, "ok")) as tests:
+            st = self.tick()
+        tests.assert_called_once()
+        self.assertEqual(self.gh.labels(A, 2), {"approved"})
+        self.assertEqual(st["ci_pending"], {})
+        self.tick()
+        self.assertEqual(self.gh.merged, [(A, 2)])
+        self.assertEqual([s[1] for s in self.sessions], ["maker"])
+
+    def test_nick_pulling_the_item_stops_the_watch(self) -> None:
+        self.gh.runs[1000001] = run_json(1000001, "in_progress", None)
+        self.start_ci_wait()
+        self.gh.flip_label(A, "issue", 1, "needs-maker", "needs-nick")
+        self.assertEqual(self.tick()["ci_pending"], {})
+
+    def test_missing_run_ids_are_found_and_superseded_run_is_replaced(self) -> None:
+        self.start_ci_wait(run_id=0)
+        self.gh.runs[1000001] = run_json(1000001, "in_progress", None)
+        st = self.tick()
+        self.assertEqual(st["ci_pending"][f"{A}#1"]["run_ids"], [1000001])
+        self.gh.runs[1000001] = run_json(1000001, conclusion="cancelled")
+        self.gh.jobs[1000001] = [job_json(31, "ipa", "cancelled")]
+        self.gh.annotations[31] = [SUPERSEDED]
+        self.gh.runs[1000002] = run_json(1000002, "in_progress", None)
+        st = self.tick()
+        self.assertEqual(st["ci_pending"][f"{A}#1"]["run_ids"], [1000002])
+        self.assertEqual(self.gh.reruns, [])
+
+
+class TestSlots(EngineCase):
+    def test_a4_repos_run_together_but_one_repo_never_overlaps(self) -> None:
+        self.held(A, B)
+        for repo, number in ((A, 1), (A, 2), (B, 3), (B, 4)):
+            self.gh.add(repo, number, "issue", "needs-maker")
+            self.gh.add(repo, number + 10, "pr", branch=f"mc/issue-{number}", body=f"Closes #{number}")
+        st = self.tick()
+        self.assertEqual(sorted(e["repo"] for e in st["slots"].values()), [A, B])
+        self.assertEqual(st["runner"]["status"], "running")
+        waiting = {(q["repo"], q["number"]): q["waiting_reason"] for q in st["queue"]}
+        self.assertEqual(set(waiting), {(A, 2), (B, 4)})
+        self.assertIn("Repo busy", waiting[(A, 2)])
+        self.tick()  # polling again must not double up
+        self.assertEqual(len(self.sessions), 2)
+        for e in self.hold.values():
+            e.set()
+        for _ in range(12):
+            self.tick()
+        self.assertEqual(len(self.gh.merged), 4)
+        self.assertEqual(self.max_running, {A: 1, B: 1})
+        self.assertGreaterEqual(self.max_total, 2)
+
+    def test_slot_limit_fast_lane_first_and_repo_fairness(self) -> None:
+        self.write_config(max_slots=1)
+        for n in (1, 2, 3):
+            self.gh.add(A, n, "issue", "needs-maker")
+        self.gh.add(B, 4, "issue", "needs-maker")
+        self.gh.add(C, 5, "issue", "needs-maker", "fast-lane")
+        self.reply["maker"] = "MAKER_STATUS: NEEDS-NICK"
+        for _ in range(5):
+            self.tick()
+        self.assertEqual([s[2] for s in self.sessions], [C, A, B, A, A])  # B does not wait for all of A
+
+    def test_needs_nick_frees_the_slot(self) -> None:
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.reply["maker"] = "MAKER_STATUS: NEEDS-NICK"
+        st = self.tick()
+        self.assertEqual(st["slots"], {})
+        self.assertEqual(self.gh.labels(A, 1), {"needs-nick"})
+        self.tick()
+        self.assertEqual(len(self.sessions), 1)
+
+    def test_merge_waits_for_running_session_in_same_repo(self) -> None:
+        self.held(A)
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.tick()
+        self.gh.add(A, 9, "pr", "approved", branch="mc/issue-8", body="Closes #8")
+        st = self.tick()
+        self.assertEqual(self.gh.merged, [])
+        self.assertIn("Waiting to merge", st["queue"][0]["waiting_reason"])
+        self.hold[A].set()
+        self.settle()
+        self.tick()
+        self.assertEqual(self.gh.merged, [(A, 9)])
+
+    def test_live_session_of_previous_runner_keeps_its_repo_reserved(self) -> None:
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.eng.state["slots"] = {"1": {
+            "slot": 1, "repo": A, "issue_number": 1, "pr_number": None, "role": "maker", "pid": os.getppid(),
+            "started_at": config.utc_now_iso(), "locked_assignment": {"maker": AGY1, "checker": "claude"}}}
+        self.eng.tick()
+        self.assertEqual(self.sessions, [])
+        self.assertFalse(self.eng.agy.is_free_for(AGY2.split(":")[1]))
+        self.eng.state["slots"]["1"]["pid"] = 9999999  # it ended
+        self.tick()
+        self.assertEqual([s[0] for s in self.sessions], [AGY1])  # relaunched once, same account
+        self.assertTrue(self.eng.agy.is_free_for(AGY2.split(":")[1]))
+
+    def test_failed_session_counts_as_one_interruption(self) -> None:
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.gh.add(A, 2, "pr", branch="mc/issue-1", body="Closes #1")
+        real, self.eng.agent_runner = self.eng.agent_runner, mock.Mock(
+            side_effect=lambda *a: (a[5](123), (_ for _ in ()).throw(RuntimeError("boom"))))
+        self.tick()
+        self.assertEqual(self.eng.state["item_history"][f"{A}#1"]["interruptions"], 1)
+        self.tick()
+        self.assertEqual(self.gh.labels(A, 1), {"needs-nick"})
+
+
+class TestAccountPool(EngineCase):
+    def low_quota(self, agent: str) -> None:
+        self.low[agent] = quota.QuotaCheckResult(agent, False, reset_time="2099-01-01T00:00:00Z",
+                                                 windows=[quota.QuotaWindow("5h", 1.0, "2099-01-01T00:00:00Z", 20.0)])
+
+    def test_low_account_is_skipped_at_claim(self) -> None:
+        self.low_quota("claude")
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.held(A)
+        st = self.tick()
+        pair = st["slots"]["1"]["locked_assignment"]
+        self.assertNotIn("claude", pair.values())
+        self.assertNotEqual(pair["maker"], pair["checker"])
+
+    def test_locked_pair_waits_instead_of_rotating(self) -> None:
+        self.gh.add(A, 2, "pr", "needs-maker", branch="mc/issue-1", body="Closes #1")
+        self.eng.state["item_history"][f"{A}#1"] = {"locked_assignment": {"maker": "claude", "checker": AGY1}}
+        self.low_quota("claude")
+        st = self.tick()
+        self.assertEqual(self.sessions, [])
+        self.assertIn("claude", st["parked"][f"{A}#1"]["reason"])
+
+    def test_all_low_waits_with_reason_and_one_comment(self) -> None:
+        for agent in config.VALID_AGENTS:
+            self.low_quota(agent)
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.tick()
+        st = self.tick()
+        self.assertEqual(self.sessions, [])
+        self.assertIn("No maker account is above", st["parked"][f"{A}#1"]["reason"])
+        self.assertIn("No maker account is above", st["queue"][0]["waiting_reason"])
+        self.assertEqual(len(self.gh.comments), 1)
+        self.assertNotIn("@", self.gh.comments[0][2])
+
+    def test_unreadable_quota_is_not_a_reason_to_rotate(self) -> None:
+        self.low["claude"] = quota.QuotaCheckResult("claude", False, error="network down")
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.tick()
+        self.assertEqual(self.sessions, [])
+
+    def test_same_agy_account_shares_login_and_different_account_waits(self) -> None:
+        self.write_config(maker=AGY2, checker="claude")
+        self.held(A, B, C)
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.gh.add(B, 2, "issue", "needs-maker")
+        self.gh.add(C, 3, "pr", "needs-checker", branch="mc/issue-4", body="Closes #4")
+        self.eng.state["item_history"][f"{C}#4"] = {"locked_assignment": {"maker": "claude", "checker": AGY3}}
+        st = self.tick()
+        self.assertEqual(sorted(e["repo"] for e in st["slots"].values()), [A, B])
+        self.assertEqual(self.active, AGY2.split(":")[1])
+        self.assertIn("agy login is in use", st["queue"][0]["waiting_reason"])
+        self.hold[A].set()
+        self.settle()
+        self.assertEqual(self.active, AGY2.split(":")[1])  # B still needs it
+        self.hold[B].set()
+        self.settle()
+        self.assertEqual(self.active, AGY1.split(":")[1])  # original login back
+
+
+class TestCiParsing(unittest.TestCase):
+    def test_maker_ci_lines(self) -> None:
+        text = "CI_RUNS: 1\nwork\nCI_BRANCH: mc/issue-4\nCI_RUNS: 52648335818, https://github.com/o/r/actions/runs/52648335744\nMAKER_STATUS: CI_PENDING\n"
+        self.assertEqual(adapters.parse_maker_status(text), "CI_PENDING")
+        self.assertEqual(adapters.parse_ci_runs(text), [52648335818, 52648335744])
+        self.assertEqual(adapters.parse_ci_runs("MAKER_STATUS: CI_PENDING"), [])
+
+    def test_classify_job(self) -> None:
+        cases = [
+            ("cancelled", [], [NOT_ACQUIRED], "capacity"),
+            ("cancelled", [], [], "capacity"),
+            ("cancelled", [], [SUPERSEDED], "superseded"),
+            ("cancelled", [], ["The run was canceled by @someone."], "other"),
+            ("failure", [("Build", "failure")], [], "real"),
+            ("cancelled", [("Run npm test", "cancelled")], ["The job has exceeded the maximum execution time of 15m0s"], "real"),
+            ("failure", [("Build", "success")], ["The hosted runner lost communication with the server."], "other"),
+        ]
+        for conclusion, steps, notes, expected in cases:
+            with self.subTest(expected=expected, notes=notes):
+                self.assertEqual(ci.classify_job(job_json(1, "j", conclusion, steps), notes).kind, expected)
+        self.assertIsNone(ci.classify_job(job_json(1, "j", "skipped"), []))
+
+
+class TestWorktrees(unittest.TestCase):
+    def git(self, *args: str, cwd: Path) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args],
+                              cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_items_get_separate_trees_and_unsaved_work_survives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            origin = home / "origin.git"
+            self.git("init", "--bare", "-b", "master", str(origin), cwd=home)
+            base = git_ops.repo_clone_dir("o/r", home=home)
+            base.parent.mkdir(parents=True)
+            self.git("clone", str(origin), str(base), cwd=home)
+            self.git("checkout", "-B", "master", cwd=base)
+            (base / "f.txt").write_text("one\n")
+            self.git("add", ".", cwd=base)
+            self.git("commit", "-m", "one", cwd=base)
+            self.git("push", "origin", "master", cwd=base)
+            self.git("checkout", "-b", "mc/issue-1", cwd=base)  # as left behind by the old runner
+
+            def maker(issue: int, resume: bool) -> tuple[Path, Path | None]:
+                return git_ops.prepare_maker_worktree("o/r", "master", f"mc/issue-{issue}", issue, resume, home=home)
+
+            one, _ = maker(1, False)
+            two, _ = maker(2, False)
+            self.assertNotEqual(one, two)
+            (one / "f.txt").write_text("changed\n")
+            self.assertEqual((two / "f.txt").read_text(), "one\n")
+            self.git("commit", "-am", "work", cwd=one)
+            self.git("push", "origin", "mc/issue-1", cwd=one)
+
+            checker = git_ops.prepare_checker_checkout("o/r", "mc/issue-1", 1, home=home)
+            self.assertEqual((checker / "f.txt").read_text(), "changed\n")
+
+            again, preserved = maker(1, True)  # next round continues from the pushed branch, in place
+            self.assertEqual((again, preserved), (one, None))
+            self.assertEqual((again / "f.txt").read_text(), "changed\n")
+
+            (one / "f.txt").write_text("unsaved\n")
+            _, preserved = maker(1, True)
+            self.assertEqual((preserved / "f.txt").read_text(), "unsaved\n")
+            self.assertEqual((one / "f.txt").read_text(), "changed\n")
+
+            removed = git_ops.cleanup_item_worktrees("o/r", 1, "mc/issue-1", home=home)
+            self.assertEqual(len(removed), 3)
+            self.assertEqual([p.name for p in two.parent.iterdir()], ["issue-2-maker"])
+
+
+if __name__ == "__main__":
+    unittest.main()

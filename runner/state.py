@@ -10,7 +10,6 @@ from .config import (
     RunnerConfig,
     atomic_write_json,
     get_state_path,
-    is_pid_alive,
     read_json,
     utc_now_iso,
 )
@@ -25,12 +24,16 @@ def default_state() -> dict[str, Any]:
             "started_at": utc_now_iso(),
             "last_poll_at": None,
         },
-        "in_flight": None,
+        "slots": {},  # slot id ("1".."N") -> running agent session
+        "in_flight": None,  # first entry of `slots`, kept for older readers
+        "ci_pending": {},  # item key -> CI runs the runner is watching (holds no slot)
+        "repo_served": {},  # repo -> dispatch sequence number, for round-robin fairness
         "last_assigned": None,
         "queue": [],
         "parked": {},
         "item_history": {},
         "last_seen_quotas": {},
+        "quota_refresh": {},  # last refresh-all: started_at, completed_at, pending accounts, restore_to
         "log_tail": [],
     }
 
@@ -65,6 +68,8 @@ def choose_next_assignment(config: RunnerConfig, state: dict[str, Any]) -> dict[
     if config.mode == "round_robin":
         last = state.get("last_assigned")
         if isinstance(last, dict):
+            # Swap relative to the pair that was due, even if quota made the runner pick another account
+            last = last.get("due") or last
             last_maker = last.get("maker")
             last_checker = last.get("checker")
             if {last_maker, last_checker} == {config.maker, config.checker}:
@@ -72,13 +77,16 @@ def choose_next_assignment(config: RunnerConfig, state: dict[str, Any]) -> dict[
     return {"maker": config.maker, "checker": config.checker}
 
 
-def record_assignment(state: dict[str, Any], assignment: dict[str, str], key: str) -> None:
+def record_assignment(
+    state: dict[str, Any], assignment: dict[str, str], key: str, due: dict[str, str] | None = None
+) -> None:
     """Persist last_assigned immediately when a new item is claimed (survives restarts)."""
     state["last_assigned"] = {
         "maker": assignment["maker"],
         "checker": assignment["checker"],
         "assigned_at": utc_now_iso(),
         "item": key,
+        "due": dict(due or assignment),
     }
 
 
@@ -108,23 +116,11 @@ def apply_reassign_requests(config: RunnerConfig, state: dict[str, Any]) -> list
     return applied
 
 
-def check_interrupted_in_flight(state: dict[str, Any]) -> str | None:
-    """Detect whether an in-flight round was interrupted by a runner crash / PC sleep.
-
-    Returns:
-      - None: no interrupted in-flight item (either none, or PID is still alive)
-      - "relaunch": first interruption -> caller should relaunch that round once
-      - "escalate": second interruption of the same round -> caller should label needs-nick
-    """
-    in_flight = state.get("in_flight")
-    if not isinstance(in_flight, dict):
-        return None
-    pid = int(in_flight.get("pid") or 0)
-    if pid and is_pid_alive(pid):
-        return None
-    interruptions = int(in_flight.get("interruptions") or 0)
+def register_interruption(entry: dict[str, Any]) -> str:
+    """Count an interrupted round: "relaunch" the first time, "escalate" the second."""
+    interruptions = int(entry.get("interruptions") or 0)
     if interruptions < 1:
-        in_flight["interruptions"] = interruptions + 1
-        in_flight["pid"] = None
+        entry["interruptions"] = interruptions + 1
+        entry["pid"] = None
         return "relaunch"
     return "escalate"

@@ -417,3 +417,19 @@ Approved changes to this spec after the original design.
   restart, and reported every file missing when GitHub was unreachable;
   nothing depended on it, because the loop runs from issue acceptance
   criteria.
+- 2026-12-30 (Nick): parallel runner. Replaces "one active PR at a time" and
+  "agy rounds are strictly serialized": up to 3 sessions at once
+  (configurable), one per repo, fast lane first, repos taking turns. agy
+  sessions overlap only on the same account. Makers no longer wait for CI:
+  they exit `CI_PENDING` and the runner watches the runs. Reason: makers held
+  the only slot for 45-60 min on 2026-12-29.
+- 2026-12-30 (Nick): account pool at claim time. Narrows "no quota-based
+  rerouting": when an item is first claimed, an account under its threshold is
+  skipped and another account in the pool may take it. No rotation mid-loop:
+  the pair is locked for that item and waits for quota.
+- 2026-12-30 (Nick): scheduled quota refresh of every account, hourly by
+  default. Replaces "background quota refresh stays OFF" for inactive agy
+  accounts. It uses the official `agy usage` with switch, check, switch back,
+  costs 0 tokens, and can be turned off (`quota_refresh_minutes: 0`).
+- 2026-12-30: each item has its own maker and checker worktree. Unsaved work
+  is moved aside and kept, instead of stopping at `needs-nick`.

@@ -138,6 +138,29 @@ def list_github_repos_via_gh() -> list[dict[str, Any]]:
     return result
 
 
+def summarize_quota(snaps: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Newest good figures (or None), plus how old they are and any newer failed check."""
+    good = [s for s in snaps if quota.snapshot_age_seconds(s) is not None]
+    best = max(good, key=lambda s: str(s["checked_at"]), default=None)
+    checked_at = str(best["checked_at"]) if best else ""
+    errors = [
+        (str(s.get("last_error_at") or s.get("checked_at") or ""), s.get("last_error") or s.get("error"))
+        for s in snaps
+        if s.get("last_error") or s.get("error")
+    ]
+    error_at, error = max(errors, default=("", ""))
+    if error_at < checked_at:
+        error_at, error = "", ""
+    age = quota.snapshot_age_seconds(best)
+    return best, {
+        "never_checked": best is None,
+        "age_seconds": age,
+        "stale": age is None or age > quota.CLAIM_MAX_AGE_SECONDS,
+        "error": error,
+        "error_at": error_at,
+    }
+
+
 class DashboardApp:
     """Application state and business logic for the Maker-Checker dashboard."""
 
@@ -194,20 +217,16 @@ class DashboardApp:
             active_agy = self.active_agy_getter()
             next_pair = choose_next_assignment(cfg, st)
 
-            # Merge runner's last_seen_quotas with any dashboard-refreshed live quotas (newer wins)
             quotas_merged: dict[str, Any] = {}
-            runner_quotas = st.get("last_seen_quotas") or {}
+            quota_status: dict[str, Any] = {}
             for agent_id in VALID_AGENTS:
-                rq = runner_quotas.get(agent_id)
-                lq = self._live_quotas.get(agent_id)
-                if lq and rq:
-                    quotas_merged[agent_id] = lq if str(lq.get("checked_at", "")) >= str(rq.get("checked_at", "")) else rq
-                elif lq:
-                    quotas_merged[agent_id] = lq
-                elif rq:
-                    quotas_merged[agent_id] = rq
-                else:
-                    quotas_merged[agent_id] = None
+                snaps = [s for s in (self._live_quotas.get(agent_id), (st.get("last_seen_quotas") or {}).get(agent_id)) if s]
+                quotas_merged[agent_id], quota_status[agent_id] = summarize_quota(snaps)
+            refresh = dict(st.get("quota_refresh") or {})
+            requested = cfg.quota_refresh_requested_at
+            refresh["requested_at"] = requested
+            refresh["waiting_for_runner"] = bool(requested) and requested != refresh.get("handled_request")
+            refresh["interval_minutes"] = cfg.quota_refresh_minutes
 
             same_model_warning = cfg.maker.startswith("agy:") and cfg.checker.startswith("agy:")
             watched_out = []
@@ -237,15 +256,23 @@ class DashboardApp:
                     "maker_timeout_seconds": cfg.maker_timeout_seconds,
                     "checker_timeout_seconds": cfg.checker_timeout_seconds,
                     "reassign_requests": cfg.reassign_requests,
+                    "max_slots": cfg.max_slots,
+                    "agent_pool": cfg.agent_pool,
+                    "max_ci_fix_rounds": cfg.max_ci_fix_rounds,
+                    "quota_refresh_minutes": cfg.quota_refresh_minutes,
                 },
                 "same_model_warning": same_model_warning,
                 "next_assignment": next_pair,
                 "runner": st.get("runner"),
                 "in_flight": st.get("in_flight"),
+                "slots": st.get("slots") or {},
+                "ci_pending": st.get("ci_pending") or {},
                 "last_assigned": st.get("last_assigned"),
                 "queue": st.get("queue") or [],
                 "parked": st.get("parked") or {},
                 "quotas": quotas_merged,
+                "quota_status": quota_status,
+                "quota_refresh": refresh,
                 "log_tail": (st.get("log_tail") or [])[-50:],
             }
 
@@ -270,9 +297,18 @@ class DashboardApp:
             a_key = f"agy:{active_agy}"
             a_res = self.agy_quota_fn(a_key, False).to_dict()
         with self._lock:
-            self._live_quotas["claude"] = c_res
-            if active_agy and a_res is not None:
-                self._live_quotas[f"agy:{active_agy}"] = a_res
+            for key, res in (("claude", c_res), (f"agy:{active_agy}", a_res)):
+                if res is not None:
+                    self._live_quotas[key] = quota.merge_snapshot(self._live_quotas.get(key), res)
+        return self.get_dashboard_payload()
+
+    def request_quota_refresh(self) -> dict[str, Any]:
+        """Ask the runner to refresh all accounts. Only the runner may switch the agy login, because
+        only it knows whether a session is using it."""
+        with self._lock:
+            cfg = self._load_or_default_config()
+            cfg.quota_refresh_requested_at = utc_now_iso()
+            self._save_config(cfg)
         return self.get_dashboard_payload()
 
     def list_repos(self, force_refresh: bool = False) -> dict[str, Any]:
@@ -648,6 +684,8 @@ def make_handler(
                     self._send_json(app.update_assignment(body))
                 elif path == "/api/quotas/refresh":
                     self._send_json(app.refresh_active_quotas())
+                elif path == "/api/quotas/refresh-all":
+                    self._send_json(app.request_quota_refresh(), status=202)
                 elif path == "/api/watched-repos":
                     self._send_json(app.add_watched_repo(body, wait_for_labels=False), status=201)
                 elif path == "/api/parked/reassign":

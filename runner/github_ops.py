@@ -52,7 +52,7 @@ class QueueItem:
 class GitHubClient:
     """Thin wrapper around the `gh` CLI (uses Nick's authenticated gh session)."""
 
-    def _run(self, args: list[str], timeout: int = 30) -> str:
+    def _run(self, args: list[str], timeout: int = 30, input_text: str = "") -> str:
         proc = subprocess.run(
             [find_gh_exe(), *args],
             capture_output=True,
@@ -60,7 +60,7 @@ class GitHubClient:
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
+            input=input_text,
             creationflags=NO_WINDOW,
         )
         if proc.returncode != 0:
@@ -242,7 +242,8 @@ class GitHubClient:
 
     def comment(self, repo: str, kind: str, number: int, body: str) -> None:
         cmd = "pr" if kind == "pr" else "issue"
-        self._run([cmd, "comment", str(number), "--repo", repo, "--body", body])
+        # stdin, not argv: CI log excerpts can hold characters the Windows gh.cmd shim would interpret
+        self._run([cmd, "comment", str(number), "--repo", repo, "--body-file", "-"], input_text=body)
 
     def create_issue(self, repo: str, title: str, body: str, labels: list[str] | None = None) -> dict[str, Any]:
         args = ["issue", "create", "--repo", repo, "--title", title, "--body", body]
@@ -264,6 +265,54 @@ class GitHubClient:
             "title": title,
             "labels": list(labels or []),
         }
+
+    # --- GitHub Actions (CI watcher) ---
+
+    def get_branch_sha(self, repo: str, branch: str) -> str | None:
+        """Current head commit of a branch, or None if the branch does not exist."""
+        try:
+            raw = self._run(["api", f"repos/{repo}/git/ref/heads/{branch}"])
+        except RuntimeError as exc:
+            if "HTTP 404" in str(exc):
+                return None
+            raise
+        return str(json.loads(raw)["object"]["sha"])
+
+    def get_run(self, repo: str, run_id: int) -> dict[str, Any] | None:
+        """One workflow run, or None if the id does not exist in this repo."""
+        try:
+            return json.loads(self._run(["api", f"repos/{repo}/actions/runs/{run_id}"]))
+        except RuntimeError as exc:
+            if "HTTP 404" in str(exc):
+                return None
+            raise
+
+    def list_runs_for_sha(self, repo: str, sha: str) -> list[dict[str, Any]]:
+        """Workflow runs for a full commit SHA, newest first."""
+        raw = self._run(["api", f"repos/{repo}/actions/runs?head_sha={sha}"])
+        return list(json.loads(raw or "{}").get("workflow_runs") or [])
+
+    def get_run_jobs(self, repo: str, run_id: int) -> list[dict[str, Any]]:
+        """Jobs of the run's latest attempt."""
+        raw = self._run(["api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"])
+        return list(json.loads(raw or "{}").get("jobs") or [])
+
+    def get_job_annotations(self, repo: str, job_id: int) -> list[str]:
+        raw = self._run(["api", f"repos/{repo}/check-runs/{job_id}/annotations"])
+        return [str(a.get("message") or "") for a in json.loads(raw or "[]")]
+
+    def get_job_log(self, repo: str, job_id: int) -> str:
+        path = f"repos/{repo}/actions/jobs/{job_id}/logs"
+        try:
+            # gh refuses to print logs holding colour codes without this flag; older gh lacks the flag
+            return self._run(["api", "--allow-escape-sequences", path], timeout=60)
+        except RuntimeError as exc:
+            if "unknown flag" not in str(exc):
+                raise
+            return self._run(["api", path], timeout=60)
+
+    def rerun_failed_jobs(self, repo: str, run_id: int) -> None:
+        self._run(["run", "rerun", str(run_id), "--repo", repo, "--failed"])
 
     def squash_merge(self, repo: str, pr_number: int) -> None:
         self._run(["pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"])

@@ -81,8 +81,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "get_status",
             "description": (
                 "Get full Maker-Checker status including runner health, active agy account, "
-                "Antigravity GUI state, maker/checker config, next assignment, in-flight item, "
-                "queue, parked items, quotas, watched repos, and recent audit logs."
+                "Antigravity GUI state, maker/checker config, next assignment, running slots, "
+                "items waiting on CI, queue, parked items, quotas (with age and errors in quota_status), watched repos, and recent audit logs."
             ),
             "inputSchema": {
                 "type": "object",
@@ -100,7 +100,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "get_queue",
-            "description": "Get the current in-flight item, queued items, parked items, and next assignment.",
+            "description": "Get running slots, items waiting on CI, queued items (with waiting_reason), parked items, and next assignment.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -582,6 +582,8 @@ class MCPDispatcher:
                 "runner": payload.get("runner"),
                 "next_assignment": payload.get("next_assignment"),
                 "in_flight": payload.get("in_flight"),
+                "slots": payload.get("slots") or {},
+                "ci_pending": payload.get("ci_pending") or {},
                 "queue": payload.get("queue") or [],
                 "parked": payload.get("parked") or {},
             }

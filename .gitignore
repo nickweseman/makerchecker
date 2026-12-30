@@ -17,6 +17,9 @@ config.json
 state.json
 *.lock
 
+# Local agent config and worktrees
+.claude/
+
 # OS / Editors
 .DS_Store
 Thumbs.db

@@ -1066,3 +1066,11 @@ a.gh-link:hover {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.22);
 }
+
+/* Parallel slots, CI waits, quota age */
+.slot-list { display: grid; gap: 12px; }
+.subhead { margin: 18px 0 8px; font-size: 13px; }
+.quota-stale { opacity: 0.45; filter: grayscale(1); }
+.quota-age { font-size: 12px; padding-top: 4px; border-top: 1px solid var(--border); color: #86efac; }
+.quota-age.is-stale { color: #fcd34d; }
+.quota-never { font-weight: 600; color: #fcd34d; }

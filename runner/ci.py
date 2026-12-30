@@ -1,0 +1,149 @@
+"""GitHub Actions run inspection for the runner-side CI watcher (no agent session involved)."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+MAX_CAPACITY_RERUNS = 3
+MAX_EXCERPTS = 3
+LOG_CONTEXT_LINES = 40
+LOG_EXCERPT_CHARS = 3500
+
+_OK_CONCLUSIONS = {"success", "skipped", "neutral"}
+_FAILED_STEP_CONCLUSIONS = {"failure", "timed_out"}
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_LOG_TS_RE = re.compile(r"^\ufeff?\d{4}-\d{2}-\d{2}T[\d:.]+Z ?")
+
+
+@dataclass
+class JobProblem:
+    """One job that did not pass.
+
+    kind: "real" (code/test failure), "capacity" (GitHub never gave it a machine),
+    "superseded" (cancelled in favour of a newer run), or "other" (needs a human).
+    """
+
+    kind: str
+    job_id: int
+    name: str
+    url: str = ""
+    step: str = ""
+    detail: str = ""
+
+
+@dataclass
+class RunReport:
+    run_id: int
+    name: str
+    url: str
+    attempt: int
+    workflow_id: int
+    outcome: str  # "pending", "green", "real", "capacity", "superseded", "other"
+    problems: list[JobProblem] = field(default_factory=list)
+
+    def summary(self) -> dict[str, Any]:
+        return {"id": self.run_id, "name": self.name, "url": self.url, "attempt": self.attempt, "outcome": self.outcome}
+
+
+def classify_job(job: dict[str, Any], annotations: list[str]) -> JobProblem | None:
+    """Classify one completed job; None when it passed or was skipped."""
+    conclusion = str(job.get("conclusion") or "")
+    if conclusion in _OK_CONCLUSIONS:
+        return None
+    steps = job.get("steps") or []
+    failed = [s for s in steps if s.get("conclusion") in _FAILED_STEP_CONCLUSIONS]
+    note = "; ".join(annotations)
+    problem = JobProblem(
+        kind="other",
+        job_id=int(job.get("id") or 0),
+        name=str(job.get("name") or "job"),
+        url=str(job.get("html_url") or ""),
+        detail=note or f"job concluded '{conclusion}'",
+    )
+    if failed:
+        problem.kind = "real"
+        problem.step = ", ".join(str(s.get("name")) for s in failed)
+    elif steps and (conclusion == "timed_out" or "maximum execution time" in note):
+        problem.kind = "real"
+        problem.step = next((str(s.get("name")) for s in steps if s.get("conclusion") == "cancelled"), "(job time limit)")
+    elif not steps and "not acquired by Runner" in note:
+        problem.kind = "capacity"
+    elif not steps and conclusion == "cancelled" and not annotations:
+        # A partial re-run carries a never-started job forward without its original annotation
+        problem.kind = "capacity"
+        problem.detail = "job was cancelled before it started (no steps ran)"
+    elif not steps and "higher priority waiting request" in note:
+        problem.kind = "superseded"
+    return problem
+
+
+def inspect_run(gh: Any, repo: str, run: dict[str, Any]) -> RunReport:
+    """Reduce a workflow run to one outcome. Run-level success decides 'required': GitHub already
+    ignores continue-on-error and skipped jobs there."""
+    report = RunReport(
+        run_id=int(run["id"]),
+        name=str(run.get("name") or "workflow"),
+        url=str(run.get("html_url") or ""),
+        attempt=int(run.get("run_attempt") or 1),
+        workflow_id=int(run.get("workflow_id") or 0),
+        outcome="pending",
+    )
+    if run.get("status") != "completed":
+        return report
+    conclusion = str(run.get("conclusion") or "")
+    if conclusion in _OK_CONCLUSIONS:
+        report.outcome = "green"
+        return report
+
+    for job in gh.get_run_jobs(repo, report.run_id):
+        if str(job.get("conclusion") or "") in _OK_CONCLUSIONS:
+            continue
+        has_failed_step = any(s.get("conclusion") in _FAILED_STEP_CONCLUSIONS for s in job.get("steps") or [])
+        notes = [] if has_failed_step else gh.get_job_annotations(repo, int(job["id"]))
+        problem = classify_job(job, notes)
+        if problem:
+            report.problems.append(problem)
+
+    if not report.problems:
+        # startup_failure = GitHub rejected the workflow file, which the maker can fix
+        kind = "real" if conclusion == "startup_failure" else "other"
+        report.problems.append(
+            JobProblem(kind, 0, report.name, report.url, "(workflow did not start)" if kind == "real" else "",
+                       f"run concluded '{conclusion}' with no failing job")
+        )
+    kinds = {p.kind for p in report.problems}
+    report.outcome = next(k for k in ("real", "other", "superseded", "capacity") if k in kinds)
+    return report
+
+
+def log_excerpt(raw_log: str) -> str:
+    """The lines leading up to the last failing command (GitHub marks each failure with ##[error])."""
+    lines = [_LOG_TS_RE.sub("", _ANSI_RE.sub("", line)).rstrip() for line in raw_log.splitlines()]
+    errors = [i for i, line in enumerate(lines) if line.startswith("##[error]")]
+    end = errors[-1] + 1 if errors else len(lines)
+    excerpt = "\n".join(lines[max(0, end - LOG_CONTEXT_LINES) : end])
+    return excerpt[-LOG_EXCERPT_CHARS:].replace("~~~~", "~ ~ ~ ~")
+
+
+def describe_failures(gh: Any, repo: str, reports: list[RunReport]) -> str:
+    """Markdown naming each failing job and step, with log excerpts for the first few."""
+    parts: list[str] = []
+    for report in reports:
+        for p in report.problems:
+            line = f"- **{report.name} / {p.name}** (run {report.run_id}, attempt {report.attempt})"
+            if p.step:
+                line += f", failing step: **{p.step}**"
+            if p.kind != "real" or not p.step:
+                line += f": {p.detail}"
+            if p.url or report.url:
+                line += f" ([details]({p.url or report.url}))"
+            if p.kind == "real" and p.job_id and len([x for x in parts if "~~~~" in x]) < MAX_EXCERPTS:
+                try:
+                    excerpt = log_excerpt(gh.get_job_log(repo, p.job_id))
+                except Exception as exc:
+                    excerpt = f"(log unavailable: {exc})"
+                line += f"\n\n~~~~text\n{excerpt}\n~~~~\n"
+            parts.append(line)
+    return "\n".join(parts)

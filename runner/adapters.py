@@ -13,7 +13,8 @@ from .config import NO_WINDOW, get_repo_root, is_agy_agent
 from .quota import clean_claude_env, find_agy_exe, find_claude_exe
 
 _VERDICT_RE = re.compile(r"^VERDICT:\s*(APPROVED|DEFECTS|NEEDS-NICK)$")
-_MAKER_STATUS_RE = re.compile(r"^MAKER_STATUS:\s*(READY|NEEDS-NICK)$")
+_MAKER_STATUS_RE = re.compile(r"^MAKER_STATUS:\s*(READY|CI_PENDING|NEEDS-NICK)$")
+_CI_RUNS_RE = re.compile(r"^CI_RUNS:\s*(.*)$", re.MULTILINE)
 
 
 @dataclass
@@ -45,6 +46,7 @@ def build_maker_prompt(
     pr_number: int | None = None,
     latest_checker_review: str = "",
     conflict_notice: str = "",
+    ci_notice: str = "",
 ) -> str:
     role_text = load_role_prompt("maker")
     parts = [
@@ -61,6 +63,8 @@ def build_maker_prompt(
     parts.append("\n### Issue Body\n\n" + (issue_body.strip() or "(empty)"))
     if conflict_notice:
         parts.append("\n### Merge Conflict Notice\n\n" + conflict_notice.strip())
+    if ci_notice:
+        parts.append("\n### CI Result to Address\n\n" + ci_notice.strip())
     if latest_checker_review:
         parts.append("\n### Latest Checker Review to Address\n\n" + latest_checker_review.strip())
     return "\n".join(parts) + "\n"
@@ -110,10 +114,18 @@ def parse_verdict(text: str) -> str | None:
 
 
 def parse_maker_status(text: str) -> str | None:
-    """Parse exact final maker status line: READY or NEEDS-NICK."""
+    """Parse exact final maker status line: READY, CI_PENDING, or NEEDS-NICK."""
     last = _last_non_empty_line(text)
     m = _MAKER_STATUS_RE.match(last)
     return m.group(1) if m else None
+
+
+def parse_ci_runs(text: str) -> list[int]:
+    """Actions run IDs from the maker's last `CI_RUNS:` line (IDs or run URLs); [] if absent."""
+    found = _CI_RUNS_RE.findall(text)
+    if not found:
+        return []
+    return list(dict.fromkeys(int(x) for x in re.findall(r"(?<![\w])\d{6,}(?!\w)", found[-1])))
 
 
 def build_cli_command(agent: str, role: str) -> tuple[list[str], dict[str, str] | None]:
