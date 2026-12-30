@@ -144,6 +144,7 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
 ## Decided: do not raise again
 
 - Missing contract-file warning on watched repos: removed 2026-12-29. The loop runs from issue acceptance criteria, and the warning was unreliable noise.
+- Narrowing the default `agent_pool`: Nick chose on 2026-12-30 to keep all four accounts, knowing the pooling caution in the spec. `agent_pool` in `config.json` can still narrow it.
 
 ## Where work picks up next
 
