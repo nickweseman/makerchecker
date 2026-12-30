@@ -8,6 +8,7 @@
   let bannerTimer = null;
   let assignmentDirty = false;
   let lastAgentOptionsHtml = "";
+  let loadedAssetVersion = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -267,7 +268,7 @@
       <div class="urgency ${isNext ? "is-next" : ""} ${u.warning ? "is-warning" : ""} ${u.stale ? "is-stale" : ""}">
         <div class="urgency-head">
           <span class="urgency-rank">#${rank} urgency</span>
-          ${isNext ? `<span class="use-next">Use next</span>` : ""}
+          ${isNext ? `<span class="use-next" title="Highest weekly burn-or-lose pressure (advisory; explicit assignment claims first)">Use next</span>` : ""}
         </div>
         <div class="urgency-track"><div class="urgency-fill" style="width:${width.toFixed(1)}%"></div></div>
         <div class="urgency-text" title="Weekly window, deadline ${escapeHtml(formatCentralTime(u.deadline))}">${escapeHtml(u.text)}</div>
@@ -343,6 +344,14 @@
   }
 
   function renderState(st) {
+    if (st.asset_version) {
+      if (loadedAssetVersion === null) {
+        loadedAssetVersion = st.asset_version;
+      } else if (loadedAssetVersion !== st.asset_version && !assignmentDirty) {
+        window.location.reload();
+        return;
+      }
+    }
     currentState = st;
 
     // Topbar pills

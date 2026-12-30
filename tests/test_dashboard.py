@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from dashboard import server
 from dashboard.server import DashboardApp, create_server
 from runner import accounts, config, quota
 
@@ -97,6 +98,35 @@ class TestDashboardHTTP(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             html = resp.read().decode("utf-8")
             self.assertIn("Maker-Checker", html)
+            self.assertIn(f"/static/app.js?v={server.static_asset_version('app.js')}", html)
+            self.assertIn(f"/static/style.css?v={server.static_asset_version('style.css')}", html)
+            self.assertIn("Next to claim", html)
+            self.assertNotIn("Preferred pair", html)
+
+        status, st = self._req("GET", "/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(st["asset_version"], server.static_asset_version("app.js"))
+
+    def test_static_asset_version_changes_when_app_js_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            static_dir = Path(td)
+            (static_dir / "index.html").write_text(
+                '<link rel="stylesheet" href="/static/style.css?v=1" />'
+                '<script src="/static/app.js?v=1"></script>',
+                encoding="utf-8",
+            )
+            (static_dir / "style.css").write_text("body { color: #fff; }\n", encoding="utf-8")
+            (static_dir / "app.js").write_text("console.log('v1');\n", encoding="utf-8")
+
+            v1 = server.static_asset_version("app.js", static_dir)
+            html1 = server.render_index_html(static_dir).decode("utf-8")
+            self.assertIn(f"/static/app.js?v={v1}", html1)
+
+            (static_dir / "app.js").write_text("console.log('v2');\n", encoding="utf-8")
+            v2 = server.static_asset_version("app.js", static_dir)
+            html2 = server.render_index_html(static_dir).decode("utf-8")
+            self.assertNotEqual(v1, v2)
+            self.assertIn(f"/static/app.js?v={v2}", html2)
 
     def test_config_assignment_validation_and_same_model_warning(self) -> None:
         # Identical choice blocked

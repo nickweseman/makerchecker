@@ -140,7 +140,7 @@
           </svg>
           <div>
             <h2>Maker / Checker Assignment</h2>
-            <p class="card-subtitle">New items take the most urgent account above its minimum; this pair decides ties and unknown urgency. In-flight PRs stay locked</p>
+            <p class="card-subtitle">This pair claims the next new item unless an account is ineligible (urgency fallback applies only then). In-flight PRs stay locked</p>
           </div>
         </div>
         <button id="swapAgentsBtn" class="btn btn-ghost btn-sm btn-icon" type="button" title="Swap Maker and Checker">
@@ -181,7 +181,7 @@
       <div class="assignment-footer">
         <div class="assignment-summary">
           <div class="summary-line">
-            <span class="summary-key">Preferred pair</span>
+            <span class="summary-key">Next to claim</span>
             <span id="nextAssignmentText" class="summary-val">—</span>
           </div>
           <div class="summary-line muted small">
@@ -267,6 +267,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

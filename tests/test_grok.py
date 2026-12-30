@@ -224,7 +224,9 @@ class TestGrokQuotaAndUrgency(unittest.TestCase):
 
 class TestGrokFamilyRankingAndDashboard(EngineCase):
     def test_grok_maker_prefers_non_grok_checker_and_vice_versa(self) -> None:
-        # Make grok the most urgent account so it wins maker, and agy1 second most urgent so agy1 wins checker
+        # Explicit assignment beats urgency; test fallback checker family preference by setting
+        # explicit maker=grok and marking explicit checker=claude low so checker falls back to pool.
+        self.write_config(maker="grok", checker="claude")
         now_iso = config.utc_now_iso()
         self.eng.state["last_seen_quotas"] = {
             "grok": quota.merge_snapshot(
@@ -254,7 +256,7 @@ class TestGrokFamilyRankingAndDashboard(EngineCase):
             "claude": quota.merge_snapshot(
                 None,
                 quota.QuotaCheckResult(
-                    "claude", True, now_iso, [quota.QuotaWindow("weekly", 20.0, "2027-01-06T00:00:00Z", 10.0)]
+                    "claude", False, now_iso, [quota.QuotaWindow("weekly", 5.0, "2027-01-06T00:00:00Z", 10.0)]
                 ).to_dict(),
             ),
         }
@@ -267,6 +269,9 @@ class TestGrokFamilyRankingAndDashboard(EngineCase):
         self.assertEqual(locked["checker"], AGY1)
 
     def test_agy_maker_prefers_grok_over_another_agy_checker(self) -> None:
+        # Explicit maker=AGY1, explicit checker=claude is low -> fallback checker prefers grok
+        # (other family) over AGY2 even though AGY2 is more urgent.
+        self.write_config(maker=AGY1, checker="claude")
         now_iso = config.utc_now_iso()
         self.eng.state["last_seen_quotas"] = {
             AGY1: quota.merge_snapshot(
@@ -281,6 +286,12 @@ class TestGrokFamilyRankingAndDashboard(EngineCase):
                     AGY2, True, now_iso, [quota.QuotaWindow("weekly", 95.0, "2027-01-01T06:00:00Z", 15.0)]
                 ).to_dict(),
             ),
+            AGY3: quota.merge_snapshot(
+                None,
+                quota.QuotaCheckResult(
+                    AGY3, True, now_iso, [quota.QuotaWindow("weekly", 90.0, "2027-01-01T12:00:00Z", 15.0)]
+                ).to_dict(),
+            ),
             "grok": quota.merge_snapshot(
                 None,
                 quota.QuotaCheckResult(
@@ -290,7 +301,7 @@ class TestGrokFamilyRankingAndDashboard(EngineCase):
             "claude": quota.merge_snapshot(
                 None,
                 quota.QuotaCheckResult(
-                    "claude", True, now_iso, [quota.QuotaWindow("weekly", 20.0, "2027-01-06T00:00:00Z", 10.0)]
+                    "claude", False, now_iso, [quota.QuotaWindow("weekly", 5.0, "2027-01-06T00:00:00Z", 10.0)]
                 ).to_dict(),
             ),
         }

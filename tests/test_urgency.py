@@ -1,4 +1,4 @@
-"""Acceptance tests for quota urgency: burn-rate math, "use next", and urgency-first claims."""
+"""Acceptance tests for quota urgency: burn-rate math, "use next", explicit-first claims, and urgency fallback."""
 
 from __future__ import annotations
 
@@ -135,35 +135,78 @@ class TestDashboardUrgency(QuotaCase):
 
 
 class TestUrgencyClaims(QuotaCase):
-    def claim(self, snaps: dict, *labels: str) -> dict:
+    def claim(self, snaps: dict, *labels: str, number: int = 1) -> dict:
         self.eng.state["last_seen_quotas"] = snaps
-        self.gh.add(A, 1, "issue", "needs-maker", *labels)
+        self.gh.add(A, number, "issue", "needs-maker", *labels)
         self.held(A)
         slots = self.tick()["slots"]
         return slots["1"]["locked_assignment"] if slots else {}
 
-    def test_a3_most_urgent_maker_and_other_family_checker(self) -> None:
-        self.assertEqual(self.claim(seeded()), {"maker": AGY2, "checker": "claude"})
+    def test_explicit_assignment_beats_higher_urgency_pool_account(self) -> None:
+        # lift_log#7 scenario: dashboard grok/claude, agy accounts much more urgent -> grok claims maker.
+        self.write_config(maker="grok", checker="claude")
+        self.assertEqual(self.claim(seeded()), {"maker": "grok", "checker": "claude"})
         self.assertEqual(self.quota_calls, [])  # all figures were fresh
         (entry,) = self.events("account_claimed")
-        self.assertIn(f"maker {AGY2} (urgency 1.68%/hr", entry["message"])
-        self.assertIn("checker claude (urgency 0.73%/hr", entry["message"])
+        self.assertIn("maker grok (explicit; urgency 0.42%/hr", entry["message"])
+        self.assertIn("checker claude (explicit; urgency 0.73%/hr", entry["message"])
+        self.assertEqual(entry["data"]["dashboard_pair"], {"maker": "grok", "checker": "claude"})
+        self.assertEqual(entry["data"]["claim_mode"], {"maker": "explicit", "checker": "explicit"})
+        self.assertEqual(entry["data"]["fallback_reasons"], {})
+        self.assertAlmostEqual(entry["data"]["pct_per_hour"]["maker"], 50.0 / 120, places=3)
+        self.assertAlmostEqual(entry["data"]["pct_per_hour"]["checker"], 69.0 / 95, places=3)
 
-    def test_a3_checker_is_the_most_urgent_of_the_other_family(self) -> None:
+    def test_explicit_same_family_checker_claims(self) -> None:
+        # Explicit same-family pair is honored even though claude/grok are eligible.
+        self.write_config(maker=AGY1, checker=AGY2)
+        self.assertEqual(self.claim(seeded()), {"maker": AGY1, "checker": AGY2})
+        (entry,) = self.events("account_claimed")
+        self.assertEqual(entry["data"]["claim_mode"], {"maker": "explicit", "checker": "explicit"})
+        self.assertEqual(entry["data"]["fallback_reasons"], {})
+
+    def test_explicit_agent_not_in_pool_still_claims(self) -> None:
+        self.write_config(maker="grok", checker="claude", agent_pool=["claude", AGY1, AGY2])
+        self.assertEqual(self.claim(seeded()), {"maker": "grok", "checker": "claude"})
+
+    def test_explicit_maker_low_falls_back_to_most_urgent_eligible(self) -> None:
+        # Explicit maker (grok) is below threshold -> falls back to AGY2 (most urgent);
+        # explicit checker (claude) is still honored.
+        self.write_config(maker="grok", checker="claude")
         snaps = seeded()
-        snaps["claude"] = snap("claude", 60.0, 20)
-        self.assertEqual(self.claim(snaps), {"maker": "claude", "checker": AGY2})
+        snaps["grok"] = snap("grok", 5.0, 120)
+        self.assertEqual(self.claim(snaps), {"maker": AGY2, "checker": "claude"})
+        (entry,) = self.events("account_claimed")
+        self.assertIn(f"maker {AGY2} (fallback from grok: low; urgency 1.68%/hr", entry["message"])
+        self.assertIn("checker claude (explicit; urgency 0.73%/hr", entry["message"])
+        self.assertEqual(entry["data"]["claim_mode"], {"maker": "fallback", "checker": "explicit"})
+        self.assertEqual(entry["data"]["fallback_reasons"], {"maker": "low"})
 
-    def test_a3_checker_uses_the_maker_family_when_the_other_is_low(self) -> None:
+    def test_fallback_checker_prefers_other_family_then_most_urgent(self) -> None:
+        # Explicit maker=claude is ok; explicit checker=grok is low -> fallback picks AGY2 (most urgent non-claude).
+        self.write_config(maker="claude", checker="grok")
+        snaps = seeded()
+        snaps["grok"] = snap("grok", 5.0, 120)
+        self.assertEqual(self.claim(snaps), {"maker": "claude", "checker": AGY2})
+        (entry,) = self.events("account_claimed")
+        self.assertEqual(entry["data"]["claim_mode"], {"maker": "explicit", "checker": "fallback"})
+        self.assertEqual(entry["data"]["fallback_reasons"], {"checker": "low"})
+
+    def test_fallback_checker_uses_maker_family_when_other_families_are_low(self) -> None:
+        # Explicit maker=claude and explicit checker=grok are both low -> maker falls back to AGY2,
+        # checker falls back to AGY3 (most urgent remaining since all non-agy are low).
+        self.write_config(maker="claude", checker="grok")
         snaps = seeded()
         snaps["claude"] = snap("claude", 5.0, 95)
         snaps["grok"] = snap("grok", 5.0, 95)
         self.assertEqual(self.claim(snaps), {"maker": AGY2, "checker": AGY3})
 
-    def test_a3_below_threshold_is_never_claimed_even_if_most_urgent(self) -> None:
+    def test_fallback_never_claims_below_threshold_even_if_most_urgent(self) -> None:
+        # Explicit maker=grok is low -> fallback skips AGY2 (most urgent but under minimum) and takes AGY3.
+        self.write_config(maker="grok", checker="claude")
         for low in ({"weekly": 14.0, "hours": 1}, {"weekly": 43.8, "hours": 26, "short": 5.0}):
             with self.subTest(low):
                 snaps = seeded()
+                snaps["grok"] = snap("grok", 5.0, 120)
                 snaps[AGY2] = snap(AGY2, **low)
                 self.assertEqual(max(snaps, key=lambda a: urgency.rate_of(
                     urgency.compute_urgency(a, snaps[a], 2.0))), AGY2)
@@ -171,15 +214,41 @@ class TestUrgencyClaims(QuotaCase):
                 self.release_all()
                 self.eng = self.make_engine()
 
-    def test_stale_favourite_is_refreshed_first_and_then_decided(self) -> None:
+    def test_stale_fallback_favourite_is_refreshed_first_and_then_decided(self) -> None:
+        # Explicit maker=grok is low -> fallback checks stale top candidate AGY2 first, sees lower rate, takes AGY3.
+        self.write_config(maker="grok", checker="claude")
         snaps = seeded()
+        snaps["grok"] = snap("grok", 5.0, 120)
         snaps[AGY2] = snap(AGY2, 43.8, 26, checked_at=ago(minutes=16))
         fresh = snap(AGY2, 16.0, 26)  # used up elsewhere since: 0.6%/hr, no longer the most urgent
         self.low[AGY2] = quota.QuotaCheckResult(AGY2, True, windows=[
             quota.QuotaWindow(w["name"], w["remaining_pct"], w["reset_time"], w["threshold_pct"])
             for w in fresh["windows"]])
         self.assertEqual(self.claim(snaps), {"maker": AGY3, "checker": "claude"})
-        self.assertEqual([a for a, _ in self.quota_calls], [AGY2])  # only the favourite was checked
+        self.assertEqual([a for a, _ in self.quota_calls], [AGY2])  # only the stale fallback favourite was checked
+
+    def test_explicit_maker_gui_falls_back_to_eligible_pool_account(self) -> None:
+        # Explicit maker=AGY1 blocked by Antigravity GUI -> falls back to claude (non-agy, ok).
+        self.write_config(maker=AGY1, checker="grok")
+        snaps = seeded()
+        snaps[AGY1] = snap(AGY1, 81.6, 94, checked_at=ago(minutes=20))
+        snaps[AGY2] = snap(AGY2, 43.8, 26, checked_at=ago(minutes=20))
+        snaps[AGY3] = snap(AGY3, 89.3, 94, checked_at=ago(minutes=20))
+        for agy in (AGY1, AGY2, AGY3):
+            self.low[agy] = quota.QuotaCheckResult(agy, False, deferred_gui=True, error="Antigravity GUI is running")
+        self.assertEqual(self.claim(snaps), {"maker": "claude", "checker": "grok"})
+        (entry,) = self.events("account_claimed")
+        self.assertEqual(entry["data"]["claim_mode"], {"maker": "fallback", "checker": "explicit"})
+        self.assertEqual(entry["data"]["fallback_reasons"], {"maker": "gui"})
+
+    def test_round_robin_due_pair_is_honored_over_urgency(self) -> None:
+        # Round-robin swaps grok/claude across items even while AGY2 has the highest urgency.
+        self.write_config(maker="grok", checker="claude", mode="round_robin")
+        self.assertEqual(self.claim(seeded(), number=1), {"maker": "grok", "checker": "claude"})
+        self.release_all()
+        self.gh.items[(A, 1)]["labels"].clear()  # finish item 1 so repo A is free
+        self.eng._finished_at.clear()
+        self.assertEqual(self.claim(seeded(), number=2), {"maker": "claude", "checker": "grok"})
 
     def test_locked_item_keeps_its_pair(self) -> None:
         self.eng.state["item_history"][f"{A}#1"] = {"locked_assignment": {"maker": AGY1, "checker": "claude"}}
