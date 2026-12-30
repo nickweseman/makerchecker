@@ -5,9 +5,11 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-30)
 
-- **Runner throughput + quota freshness (2026-12-30, 59/59 tests passing): built, NOT live until Nick merges and restarts both tasks.** See "Runner state machine" and "Quota freshness" below.
+- **Runner throughput + quota freshness (2026-12-30, 59/59 tests passing): LIVE on the laptop since 2026-12-30 09:35 Central (`786dbf3`).** See "Runner state machine" and "Quota freshness" below.
   - Why: on 2026-12-29 makers held the only slot for 45-60 min while polling CI, one timed out at 3600 s waiting for simulators, and other repos queued behind them.
   - Verified by tests with fakes, by a real-git worktree test, and read-only against real Actions runs from 2026-12-29 (capacity, superseded, real failure, green). Dashboard checked in the built-in Chromium with seeded data.
+  - Verified at go-live: two full polls of 19 repos with no errors, all four accounts refreshed in 36 s with the `agy` login restored, public `/` 302 and `/mcp` without a token 401.
+  - `last_poll_at` is saved only when a poll ends, and the 3-minute wait starts after that, so it can look 4-5 minutes old on a healthy runner.
   - **Not verified:** a live agent session ending in `CI_PENDING`, a live automatic re-run, and live parallel sessions on real repos. Two trivial `agy` prompts at once on the same account did work (2026-12-30).
 - **Fast repo add (2026-12-29):** adding a watched repo in the dashboard responds in about 0.05 s (was about 6 s, longer when labels had to be created).
   - The repo is saved to `config.json` first. Labels and clone then run in background threads (`DashboardApp.add_watched_repo` in `dashboard/server.py`). Progress and errors show on the repo's row (`labels_status`, `clone_status`, `label_error`, `clone_error` in `/api/state`; in memory only, lost on dashboard restart).
@@ -148,9 +150,9 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
 
 ## Where work picks up next
 
-0. **Put the 2026-12-30 runner and quota work live** (Nick, after merging, with the queue empty and no session running):
-   - In `C:\dev\maker_checker`: `git pull`, then right away rerun `MakerChecker-Runner` and `MakerChecker-Dashboard` in Task Scheduler. `MAKER.md` is read from disk at each launch, so the old runner must not keep running with the new file.
-   - Then watch the first `CI_PENDING` item, the first two parallel sessions, and one Refresh All with Antigravity closed.
+0. **Watch the new runner's first real work** (live since 2026-12-30, no real item has run on it yet): the first `CI_PENDING` item, the first automatic CI re-run, and the first two parallel sessions.
+   - When deploying runner changes: queue empty, `git pull`, then right away rerun both tasks. `MAKER.md` is read from disk at each launch, so an old runner must not keep running with a new file.
+   - Pre-deploy copies of state and config are in `C:\Users\nickw\makerchecker\*.pre-slots-20261230.json`; delete once the new runner is trusted.
    - `lift_log_native`'s iOS workflow was failing on `master` on 2026-12-29. Until it passes, items there that wait on it will be sent back to the maker and end in `needs-nick`.
 1. **Both services are already running windowless on this laptop** via Windows Scheduled Tasks (`MakerChecker-Dashboard` at `http://127.0.0.1:8895` and `MakerChecker-Runner` polling every 3 minutes). Rerunning either in Task Scheduler kills the old PID and starts a fresh instance.
 2. **Remaining Phase 6 guardrail drills & Phase 5 confirmation**:
