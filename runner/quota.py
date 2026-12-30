@@ -91,7 +91,7 @@ def merge_snapshot(prev: dict[str, Any] | None, new: dict[str, Any]) -> dict[str
     return base
 
 
-def snapshot_age_seconds(snap: dict[str, Any] | None) -> int | None:
+def snapshot_age_seconds(snap: dict[str, Any] | None, now: datetime | None = None) -> int | None:
     """Seconds since the last good figures; None if there are none."""
     if not snap or snap.get("error") or not snap.get("checked_at"):
         return None
@@ -99,7 +99,7 @@ def snapshot_age_seconds(snap: dict[str, Any] | None) -> int | None:
         checked = datetime.fromisoformat(str(snap["checked_at"]).replace("Z", "+00:00"))
     except ValueError:
         return None
-    return max(0, int((datetime.now(timezone.utc) - checked).total_seconds()))
+    return max(0, int(((now or datetime.now(timezone.utc)) - checked).total_seconds()))
 
 
 def find_agy_exe() -> Path | None:

@@ -431,5 +431,12 @@ Approved changes to this spec after the original design.
   default. Replaces "background quota refresh stays OFF" for inactive agy
   accounts. It uses the official `agy usage` with switch, check, switch back,
   costs 0 tokens, and can be turned off (`quota_refresh_minutes: 0`).
+- 2026-12-30 (Nick): quota urgency. At first claim the runner takes the account
+  above threshold whose weekly quota must be used soonest (% left / hours to
+  the earlier of reset and account expiry), instead of the first one above
+  threshold. The dashboard's pair decides only ties and unknown urgency. The
+  checker still comes from a different model family when one is available. 5h
+  and session windows do not count towards urgency, because they would always
+  outrank weekly ones; their minimums still apply.
 - 2026-12-30: each item has its own maker and checker worktree. Unsaved work
   is moved aside and kept, instead of stopping at `needs-nick`.

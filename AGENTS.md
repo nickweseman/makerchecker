@@ -5,7 +5,10 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-30)
 
-- **Runner throughput + quota freshness (2026-12-30, 59/59 tests passing): LIVE on the laptop since 2026-12-30 09:35 Central (`786dbf3`).** See "Runner state machine" and "Quota freshness" below.
+- **Quota urgency (2026-12-30, 76/76 tests passing): built, NOT deployed.** On branch `feat/quota-urgency`; merging and deploying are Nick's call. See "Quota urgency" below.
+  - Verified by tests with seeded 2026-12-30 figures and by eye in the built-in Chromium (use next, warning, stale, under-minimum and unknown states).
+  - **Not verified:** a real claim chosen by urgency, and the page in Edge.
+- **Runner throughput + quota freshness (2026-12-30): LIVE on the laptop since 2026-12-30 09:35 Central (`786dbf3`).** See "Runner state machine" and "Quota freshness" below.
   - Why: on 2026-12-29 makers held the only slot for 45-60 min while polling CI, one timed out at 3600 s waiting for simulators, and other repos queued behind them.
   - Verified by tests with fakes, by a real-git worktree test, and read-only against real Actions runs from 2026-12-29 (capacity, superseded, real failure, green). Dashboard checked in the built-in Chromium with seeded data.
   - Verified at go-live: two full polls of 19 repos with no errors, all four accounts refreshed in 36 s with the `agy` login restored, public `/` 302 and `/mcp` without a token 401.
@@ -101,12 +104,12 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
    - "Higher priority waiting request" with no steps is **not** capacity: a newer run replaced it, so the newer one is followed.
    - Anything else (cancelled by a person, runner lost): `needs-nick` with the evidence.
    - Label pulled or item closed: the watch is dropped.
-5. **Accounts:** the first claim of an item starts from the dashboard's pair and skips accounts under threshold, using `agent_pool` in `config.json` (default: all four accounts). The pair is then locked for all rounds of that item; a locked account that runs low waits, it is never swapped. An unreadable quota also waits, it does not rotate.
+5. **Accounts:** the first claim of an item takes the most urgent account above its thresholds (see "Quota urgency"), from the dashboard's pair plus `agent_pool` in `config.json` (default: all four accounts). The checker comes from the other model family when one is available. The dashboard's pair decides only ties and unknown urgency. The pair is then locked for all rounds of that item; a locked account that runs low waits, it is never swapped. If the dashboard's own choice is reached and its quota is unreadable, the item waits; it does not rotate.
 6. **agy login is machine-wide** (`AgyLease` in `runner/accounts.py`): sessions on the same agy account may overlap; a different agy account waits until they end. So `agy` maker + `claude` checker gives the most parallelism.
 7. **Worktrees:** `C:\Users\nickw\makerchecker\worktrees\<owner>__<repo>\issue-<n>-maker` and `-checker`, made from the shared clone in `repos\`. They are per item, so a later round finds its files again. Removed on merge. Unsaved work found at the start of a round is moved to `issue-<n>-maker-preserved-<time>`, never deleted before the merge (this replaces the old "dirty clone -> `needs-nick`" stop).
 8. **Restart:** `slots`, `ci_pending`, `repo_served` and quotas are all in `state.json`. CI watches just continue. An agent still running from the old process keeps its slot and repo until it ends; then its round is relaunched once, and a second interruption goes to `needs-nick`.
 
-`config.json` keys added (all optional): `max_slots`, `agent_pool`, `max_ci_fix_rounds`, `quota_refresh_minutes` (0 = off, else 15 or more), `quota_refresh_requested_at` (written by the dashboard button). Config is re-read every poll.
+`config.json` keys added (all optional): `max_slots`, `agent_pool`, `max_ci_fix_rounds`, `quota_refresh_minutes` (0 = off, else 15 or more), `quota_refresh_requested_at` (written by the dashboard button), `burn_warning_pct_per_hour` (default 2). Config is re-read every poll.
 
 `in_flight` in `state.json` and the API is now just the first slot, kept for older readers. Use `slots`.
 
@@ -118,7 +121,7 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
 - A quota result is thrown away if the `agy` login changed during the check, so figures never land on the wrong account.
 - A poll skips an item whose session ended after that poll's listing began, because its labels may be stale. In tests, wait for the slot thread to end before polling again.
 - Tests about parking must limit `agent_pool` to the pair under test, or the pool picks another account instead.
-- The five test modules are independent and can run at the same time, one process each.
+- The six test modules are independent and can run at the same time, one process each.
 
 ## Quota freshness (since 2026-12-30)
 
@@ -129,6 +132,18 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
 - Hourly by default (free, and claims re-check anything older than 15 minutes anyway).
 - `last_seen_quotas` keeps the last good figures and their `checked_at`; failures go in `last_error` beside them. The API's `quota_status` gives age, stale (over 15 min), never-checked and error per account.
 - MCP `refresh_quotas` is unchanged: Claude and the active agy account only.
+
+## Quota urgency (since 2026-12-30)
+
+Code: `runner/urgency.py`, used by both the runner and the dashboard.
+
+- **Urgency = weekly % left / hours until min(weekly reset, account expiry).** Expiry dates are in `ACCOUNT_EXPIRES_ON` (`runner/config.py`), counted from the start of that day; past dates are ignored.
+- **Weekly window only (Nick, 2026-12-30).** The original request said the steepest of all windows, but a 5h or session window needs about 20%/hour even when idle, so it always won. On that day's live data it put "Use next" on the wrong account and every account in warning. Short windows still block claims below their minimums.
+- **Checker: other model family first, then urgency (Nick, 2026-12-30).** Pure urgency would often pair two agy accounts.
+- Unknown (never checked, unreadable reset time, or reset already passed) ranks last. Claude reports reset times as local text without a timezone, so they are read in the PC's timezone.
+- At claim, only the current favourite is refreshed if its figures are over 15 minutes old; then accounts are ranked again. The log event is `account_claimed` (replaces `pool_fallback`) and gives each account's urgency.
+- "Use next" skips accounts under a minimum, because the runner cannot claim them. The cards still rank them by urgency.
+- **Known trade-off:** the most urgent agy account may not be the one logged in. If another agy session is running, the item locks its pair and waits for that login, as before, but this can now happen more often than with one fixed dashboard pair. Option if it hurts throughput: prefer the login already in use.
 
 ## Phase 0 Spike Results (2026-12-27)
 
@@ -149,10 +164,10 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
 - `.github/PULL_REQUEST_TEMPLATE.md`: PR template with `Closes #<n>`, acceptance-criteria evidence bundle table, verification run, and maker checklist.
 - `MAKER.md`: Model-neutral Maker instructions (branch `mc/issue-<n>`, rebase, evidence bundle, escalation rules, final `MAKER_STATUS: READY|NEEDS-NICK` line).
 - `CHECKER.md`: Model-neutral Checker instructions (read-only verification, independent test run, `gh pr comment` review, exact final `VERDICT: APPROVED|DEFECTS|NEEDS-NICK` line).
-- `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `ci.py`, `accounts.py`, `quota.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
+- `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `ci.py`, `accounts.py`, `quota.py`, `urgency.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
 - `dashboard/`: Phase 4 loopback dashboard + MCP + OAuth 2.1 (`server.py`, `mcp.py`, `oauth.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
 - `scripts/`: PowerShell launchers and Task Scheduler installer (`run_dashboard.ps1`, `run_runner.ps1`, `install_tasks.ps1`).
-- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py` — `python -m unittest discover -s tests -v`).
+- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py` — `python -m unittest discover -s tests -v`).
 
 ## Decided: do not raise again
 
@@ -160,6 +175,8 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
 - Narrowing the default `agent_pool`: Nick chose on 2026-12-30 to keep all four accounts, knowing the pooling caution in the spec. `agent_pool` in `config.json` can still narrow it.
 
 ## Where work picks up next
+
+- **Quota urgency:** after merge, deploy by the steps in item 0 and rerun **both** tasks (the runner for claims, the dashboard for its display). Then check that the first `account_claimed` log line names the account badged "Use next".
 
 0. **Watch the new runner's first real work** (live since 2026-12-30, no real item has run on it yet): the first `CI_PENDING` item, the first automatic CI re-run, and the first two parallel sessions.
    - When deploying runner changes: queue empty, `git pull`, then right away rerun both tasks. `MAKER.md` is read from disk at each launch, so an old runner must not keep running with a new file.

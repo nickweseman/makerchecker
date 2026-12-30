@@ -25,6 +25,12 @@ VALID_AGENTS = (
 
 VALID_MODES = ("persistent", "round_robin")
 
+# Promo or subscription end dates; quota left after them is lost, so they can shorten the burn deadline
+ACCOUNT_EXPIRES_ON: dict[str, str] = {
+    VALID_AGENTS[1]: "2027-01-15",
+    VALID_AGENTS[2]: "2027-03-14",
+}
+
 STATE_LABELS = {
     "needs-maker": ("1D76DB", "Ready for Maker agent to implement or fix"),
     "needs-checker": ("FBCA04", "Ready for Checker agent to independently verify"),
@@ -172,11 +178,12 @@ class RunnerConfig:
     checker_timeout_seconds: int = 1800
     reassign_requests: dict[str, dict[str, str]] = field(default_factory=dict)
     max_slots: int = 3
-    # Accounts a new item may be assigned to when the dashboard's choice is under its quota threshold
+    # Accounts a new item may be assigned to, besides the dashboard's pair; the most urgent quota goes first
     agent_pool: list[str] = field(default_factory=lambda: list(VALID_AGENTS))
     max_ci_fix_rounds: int = 5
     quota_refresh_minutes: int = 60  # scheduled refresh of every account; 0 turns it off
     quota_refresh_requested_at: str = ""  # set by the dashboard's Refresh All button
+    burn_warning_pct_per_hour: float = 2.0  # above this, quota will probably expire unused
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -208,6 +215,8 @@ class RunnerConfig:
             errors.append("max_ci_fix_rounds must be >= 1")
         if self.quota_refresh_minutes != 0 and self.quota_refresh_minutes < 15:
             errors.append("quota_refresh_minutes must be 0 (off) or >= 15")
+        if not self.burn_warning_pct_per_hour > 0:
+            errors.append("burn_warning_pct_per_hour must be > 0")
         return errors
 
     def to_dict(self) -> dict[str, Any]:
@@ -225,6 +234,7 @@ class RunnerConfig:
             "max_ci_fix_rounds": self.max_ci_fix_rounds,
             "quota_refresh_minutes": self.quota_refresh_minutes,
             "quota_refresh_requested_at": self.quota_refresh_requested_at,
+            "burn_warning_pct_per_hour": self.burn_warning_pct_per_hour,
         }
 
     @classmethod
@@ -244,6 +254,7 @@ class RunnerConfig:
             max_ci_fix_rounds=int(data.get("max_ci_fix_rounds", 5)),
             quota_refresh_minutes=int(data.get("quota_refresh_minutes", 60)),
             quota_refresh_requested_at=str(data.get("quota_refresh_requested_at") or ""),
+            burn_warning_pct_per_hour=float(data.get("burn_warning_pct_per_hour", 2.0)),
         )
 
 
