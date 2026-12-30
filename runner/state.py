@@ -34,6 +34,7 @@ def default_state() -> dict[str, Any]:
         "item_history": {},
         "last_seen_quotas": {},
         "quota_refresh": {},  # last refresh-all: started_at, completed_at, pending accounts, restore_to
+        "escalation_emails": {},  # enabled_since, and per item: which needs-nick labeling was emailed
         "log_tail": [],
     }
 

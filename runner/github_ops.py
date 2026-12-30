@@ -190,6 +190,44 @@ class GitHubClient:
 
         return items
 
+    def list_needs_nick(self, repo: str) -> list[dict[str, Any]]:
+        """Open issues and PRs labeled `needs-nick` (up to 100)."""
+        raw = self._run(
+            ["api", "-X", "GET", f"repos/{repo}/issues", "-f", "labels=needs-nick", "-f", "state=open", "-f", "per_page=100"]
+        )
+        return [
+            {
+                "number": int(it["number"]),
+                "kind": "pr" if it.get("pull_request") else "issue",
+                "title": str(it.get("title") or ""),
+                "url": str(it["html_url"]),
+            }
+            for it in json.loads(raw or "[]")
+        ]
+
+    def last_labeled_at(self, repo: str, number: int, label_name: str) -> str:
+        """When the label was last put on, or "" if no such event. Unlike `get_label_applied_time`
+        it reads every page and raises on failure, so the answer can identify one labeling."""
+        latest, page = "", 1
+        while True:
+            events = json.loads(
+                self._run(
+                    ["api", "-X", "GET", f"repos/{repo}/issues/{number}/events", "-f", "per_page=100", "-f", f"page={page}"]
+                )
+                or "[]"
+            )
+            for e in events:
+                if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == label_name:
+                    latest = max(latest, str(e.get("created_at") or ""))
+            if len(events) < 100:
+                return latest
+            page += 1
+
+    def get_comments(self, repo: str, kind: str, number: int) -> list[dict[str, Any]]:
+        """Comments, oldest first, each with `body` and `createdAt`."""
+        cmd = "pr" if kind == "pr" else "issue"
+        return list(json.loads(self._run([cmd, "view", str(number), "--repo", repo, "--json", "comments"]))["comments"])
+
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:
         raw = self._run(
             ["issue", "view", str(number), "--repo", repo, "--json", "number,title,body,labels,state"]
