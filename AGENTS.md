@@ -6,8 +6,8 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 ## Status (as of 2026-12-30)
 
 - **Runner gaps closed (2026-12-30, 121/121 tests passing): LIVE on the laptop since 2026-12-30 11:54 Central (`c8003ed`).** Account rotation, CI merge gate, self-update, maker Cloudflare login, local secrets store, "live or NEEDS-NICK" contract. See "Merge gate", "Self-update", "Maker Cloudflare login" and "Local secrets store" below.
-  - Verified by tests with fakes and real git repos, and by running the gate read-only on real merged PRs: it would have blocked `lift_log_native` PRs 2, 6 and 8 (failed simulator jobs) and allowed the `lift_log` PRs.
-  - **Not verified:** a live rotation, a live blocked merge, a live self-restart through Task Scheduler, and any authenticated maker session (no Cloudflare token is stored yet).
+  - Verified by tests with fakes and real git repos, and by running the gate read-only on real merged PRs: it would have blocked `lift_log_native` PRs 2, 6 and 8 (failed simulator jobs) and allowed the `lift_log` PRs. Self-update verified live on 2026-12-30 11:55 Central: a push to `master` restarted the idle runner by itself (`c8003ed` to `af6d281`).
+  - **Not verified:** a live rotation, a live blocked merge, and any authenticated maker session (no Cloudflare token is stored yet).
 - **Escalation emails (2026-12-30): switched ON since 2026-12-30 11:09 Central (`c297ce0`), Cloudflare accepts the sends (first ones 2026-12-30 11:49 Central); arrival not confirmed by Nick yet.** The runner emails Nick once per `needs-nick` escalation. See "Escalation emails" below.
   - At switch-on: the three needed Windows user variables were set, the runner was restarted with no session running, and its first poll logged `Escalation email is on` with no errors.
   - Verified by tests with Cloudflare mocked, and the label and comment reads against a real closed escalation. Real sends were accepted by Cloudflare on 2026-12-30. **Not verified:** arrival in the inbox.
