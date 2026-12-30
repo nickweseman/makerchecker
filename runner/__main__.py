@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 
-from . import accounts, quota
+from . import accounts, notify, quota
 from .config import (
     RunnerLock,
     configure_windowless_stdio,
@@ -77,14 +77,14 @@ def cmd_ensure_labels(args: argparse.Namespace) -> int:
 def cmd_once(_args: argparse.Namespace) -> int:
     home = get_home_dir()
     with RunnerLock(home):
-        engine = RunnerEngine(home=home)
+        engine = RunnerEngine(home=home, alerts=notify.take_config_from_env())
         state = engine.run_once()
         print(json.dumps({"status": state["runner"], "queue_len": len(state["queue"]), "parked": len(state["parked"])}, indent=2))
     return 0
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    engine = RunnerEngine(home=get_home_dir())
+    engine = RunnerEngine(home=get_home_dir(), alerts=notify.take_config_from_env())
     engine.run_forever(replace=bool(getattr(args, "replace", False)))
     return 0
 

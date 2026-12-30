@@ -440,3 +440,6 @@ Approved changes to this spec after the original design.
   outrank weekly ones; their minimums still apply.
 - 2026-12-30: each item has its own maker and checker worktree. Unsaved work
   is moved aside and kept, instead of stopping at `needs-nick`.
+- 2026-12-30 (Nick): escalation emails. The runner sends one email per
+  `needs-nick` escalation through Cloudflare Email Sending. No per-PR,
+  per-merge or digest email. Reason: escalations should reach Nick directly.

@@ -5,7 +5,9 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-30)
 
-- **Quota urgency (2026-12-30, 76/76 tests passing): LIVE on the laptop since 2026-12-30 09:58 Central (`b24e46a`).** See "Quota urgency" below.
+- **Escalation emails (2026-12-30, 92/92 tests passing): merged, NOT live.** The runner emails Nick once per `needs-nick` escalation. Off until Nick sets the environment variables and restarts the runner. See "Escalation emails" below.
+  - Verified by tests with Cloudflare mocked, and the label and comment reads against a real closed escalation. **Not verified:** a real send, and the token.
+- **Quota urgency (2026-12-30): LIVE on the laptop since 2026-12-30 09:58 Central (`b24e46a`).** See "Quota urgency" below.
   - At go-live: both tasks restarted with an empty queue, the runner polled without errors, `/api/state` ranked the live accounts as expected, public `/` and `/oauth/authorize` returned 302 and `/mcp` without a token 401.
   - Verified by tests with seeded 2026-12-30 figures and by eye in the built-in Chromium (use next, warning, stale, under-minimum and unknown states).
   - **Not verified:** a real claim chosen by urgency, and the page in Edge.
@@ -124,7 +126,7 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
 - A quota result is thrown away if the `agy` login changed during the check, so figures never land on the wrong account.
 - A poll skips an item whose session ended after that poll's listing began, because its labels may be stale. In tests, wait for the slot thread to end before polling again.
 - Tests about parking must limit `agent_pool` to the pair under test, or the pool picks another account instead.
-- The six test modules are independent and can run at the same time, one process each.
+- The test modules are independent and can run at the same time, one process each.
 
 ## Quota freshness (since 2026-12-30)
 
@@ -148,6 +150,19 @@ Code: `runner/urgency.py`, used by both the runner and the dashboard.
 - "Use next" skips accounts under a minimum, because the runner cannot claim them. The cards still rank them by urgency.
 - **Known trade-off:** the most urgent agy account may not be the one logged in. If another agy session is running, the item locks its pair and waits for that login, as before, but this can now happen more often than with one fixed dashboard pair. Option if it hurts throughput: prefer the login already in use.
 
+## Escalation emails (since 2026-12-30)
+
+Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings, text, HTTP call) and `_send_escalation_emails` in `runner/loop.py`.
+
+- **Trigger is the label, not the runner's own escalation code.** At the end of each poll the runner lists open `needs-nick` items in watched repos. This covers every escalation path, including labels added by Muse or by hand (so using `needs-nick` as a pause also emails), and an escalation that Muse then settles itself. If the label is gone before that poll, nothing is sent.
+- **One escalation = one labeling.** The label event's time is stored in `state.json` → `escalation_emails.items`. Same time: nothing is sent. Label removed and added again: new email.
+- The record is saved as `sending` before the request. If the runner dies mid-send it becomes `unconfirmed` and is not sent again, because no duplicates was the stricter requirement.
+- A failure is logged (`escalation_email_failed`) and tried once more on the next poll, then dropped. Labels are never touched by this code.
+- Escalations from before email was turned on (`enabled_since`), or before the repo was added, are skipped, so turning it on sends no backlog. Turning email off clears `enabled_since`.
+- The token is removed from the runner's environment at startup, so agent sessions and repo tests do not inherit it. They run as the same Windows user, so this is not a hard barrier; the token should only have Email Sending: Edit.
+- The recipient and token are never logged. `RunnerEngine` sends nothing unless `alerts` is passed, so tests cannot send real mail on a PC where the variables are set.
+- The charter reason is included when the newest comment has a paragraph saying it is outside, beyond or not within the charter. There is no separate field for it.
+
 ## Phase 0 Spike Results (2026-12-27)
 
 | # | Check | Status | Verified Findings |
@@ -167,10 +182,10 @@ Code: `runner/urgency.py`, used by both the runner and the dashboard.
 - `.github/PULL_REQUEST_TEMPLATE.md`: PR template with `Closes #<n>`, acceptance-criteria evidence bundle table, verification run, and maker checklist.
 - `MAKER.md`: Model-neutral Maker instructions (branch `mc/issue-<n>`, rebase, evidence bundle, escalation rules, final `MAKER_STATUS: READY|NEEDS-NICK` line).
 - `CHECKER.md`: Model-neutral Checker instructions (read-only verification, independent test run, `gh pr comment` review, exact final `VERDICT: APPROVED|DEFECTS|NEEDS-NICK` line).
-- `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `ci.py`, `accounts.py`, `quota.py`, `urgency.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
+- `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `ci.py`, `accounts.py`, `quota.py`, `urgency.py`, `notify.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
 - `dashboard/`: Phase 4 loopback dashboard + MCP + OAuth 2.1 (`server.py`, `mcp.py`, `oauth.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
 - `scripts/`: PowerShell launchers and Task Scheduler installer (`run_dashboard.ps1`, `run_runner.ps1`, `install_tasks.ps1`).
-- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py` — `python -m unittest discover -s tests -v`).
+- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py`, `test_escalation_email.py` — `python -m unittest discover -s tests -v`).
 
 ## Decided: do not raise again
 
@@ -179,6 +194,7 @@ Code: `runner/urgency.py`, used by both the runner and the dashboard.
 
 ## Where work picks up next
 
+- **Turn on escalation emails** (Nick): set the variables in README.md and restart the runner while the queue is empty. Live only once a real escalation email has reached Nick's inbox; record that here.
 - **Quota urgency** is live since 2026-12-30, but no item has been claimed with it yet. Check that the first `account_claimed` log line names the account badged "Use next" as maker. If Antigravity is open, an item that picks an agy account other than the logged-in one waits until it is closed.
 
 0. **Watch the new runner's first real work** (live since 2026-12-30, no real item has run on it yet): the first `CI_PENDING` item, the first automatic CI re-run, and the first two parallel sessions.

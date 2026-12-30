@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import accounts, adapters, ci, git_ops, quota, urgency
+from . import accounts, adapters, ci, git_ops, notify, quota, urgency
 from .config import (
     VALID_AGENTS,
     AuditLogger,
@@ -41,6 +41,7 @@ MAX_DEFECT_ROUNDS = 3
 WAKE_SETTLE_SECONDS = 15  # after a session ends, let GitHub's label listings catch up before polling
 REQUEST_CHECK_SECONDS = 5  # how often an idle runner looks for a dashboard quota-refresh request
 NO_RUNS_GRACE_SECONDS = 15 * 60
+MAX_EMAIL_ATTEMPTS = 2  # the first try, and one retry on the next poll
 
 
 def extract_linked_issue(pr_body: str, head_branch: str) -> int | None:
@@ -102,6 +103,7 @@ class RunnerEngine:
         active_agy_getter: Callable[[], str | None] = accounts.get_active_agy_account,
         agy_switcher: Callable[[str], str | None] = accounts.switch_agy_headless,
         agy_restorer: Callable[[str | None], bool] = accounts.restore_agy_account_if_safe,
+        alerts: notify.AlertConfig | None = None,
     ):
         self.home = home or get_home_dir()
         self.gh = gh or GitHubClient()
@@ -120,6 +122,8 @@ class RunnerEngine:
         self._orphan_leases: set[str] = set()  # slots left running by a previous runner on an agy login
         self._finished_at: dict[str, float] = {}  # repo -> when its last session ended
         self._gui_reason = ""
+        self.alerts = alerts or notify.AlertConfig(turned_on=False)
+        self._announce_alerts = alerts is not None  # say once at startup whether email is on
 
     # --- state helpers ---
 
@@ -1287,6 +1291,79 @@ class RunnerEngine:
         self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-maker")
         self._log(state, "verdict_defects", f"PR {item.repo}#{item.number} defects (round {verdicts_count}/{MAX_DEFECT_ROUNDS}) -> needs-maker")
 
+    # --- escalation emails ---
+
+    def _send_escalation_emails(self, config: RunnerConfig, state: dict[str, Any], polled: set[str]) -> None:
+        """Email Nick once for each time `needs-nick` was put on an open item, whoever put it there.
+
+        The label's applied time identifies the escalation, so its record in state.json stops repeats
+        across polls and restarts, while labeling the item again counts as new.
+        """
+        off = self.alerts.disabled_reason
+        if self._announce_alerts:
+            self._announce_alerts = False
+            self._log(state, "escalation_email_config", f"Escalation email is {f'off ({off})' if off else 'on'}")
+        mail = state.setdefault("escalation_emails", {})
+        with self._lock:
+            if off:
+                mail.pop("enabled_since", None)
+                return
+            enabled_since = mail.setdefault("enabled_since", utc_now_iso())
+            sent = mail.setdefault("items", {})
+
+        for wr in config.watched_repos:
+            if wr.repo not in polled:
+                continue
+            try:
+                items = self.gh.list_needs_nick(wr.repo)
+            except Exception as exc:
+                self._log(state, "error", f"Could not list needs-nick items in {wr.repo} (will retry): {exc}")
+                continue
+            for item in items:
+                key = item_key(wr.repo, item["number"])
+                try:
+                    self._email_escalation(state, sent, key, wr.repo, item, max(enabled_since, wr.added_at))
+                except Exception as exc:
+                    self._log(state, "error", f"Escalation email step failed for {key} (will retry): {exc}")
+
+    def _email_escalation(
+        self, state: dict[str, Any], sent: dict[str, Any], key: str, repo: str, item: dict[str, Any], since: str
+    ) -> None:
+        labeled_at = self.gh.last_labeled_at(repo, item["number"], "needs-nick")
+        if not labeled_at:
+            return  # GitHub does not show the label event yet
+        record = sent.get(key) or {}
+        if record.get("labeled_at") != labeled_at:
+            record = {"labeled_at": labeled_at, "status": "new", "attempts": 0}
+            if labeled_at < since:
+                record["status"] = "skipped"
+                self._set(sent, **{key: record})
+                self._log(state, "escalation_email_skipped", f"{key} was escalated before email was on; not emailed")
+                return
+        elif record["status"] == "sending":
+            # The runner stopped mid-send. The email may have gone out, and a duplicate is not allowed
+            self._set(record, status="unconfirmed")
+            self._log(state, "escalation_email_unconfirmed", f"{key}: runner stopped while sending; not sent again")
+            return
+        elif record["status"] != "failed" or record["attempts"] >= MAX_EMAIL_ATTEMPTS:
+            return
+
+        subject = notify.build_subject(repo, item["number"], item["title"])
+        body = notify.build_body(repo, item["number"], item["url"], self.gh.get_comments(repo, item["kind"], item["number"]))
+        with self._lock:  # saved before the send, so a restart cannot repeat it
+            record.update(status="sending", attempts=record["attempts"] + 1)
+            sent[key] = record
+            self._persist(state)
+        try:
+            message_id = notify.send_email(self.alerts, subject, body)
+        except notify.EmailError as exc:
+            self._set(record, status="failed", error=str(exc))
+            again = "will retry once" if record["attempts"] < MAX_EMAIL_ATTEMPTS else "giving up"
+            self._log(state, "escalation_email_failed", f"{key}: {exc} ({again})", attempt=record["attempts"])
+            return
+        self._set(record, status="sent", sent_at=utc_now_iso(), error="")
+        self._log(state, "escalation_email_sent", f"Emailed Nick about {key}", message_id=message_id)
+
     # --- main loop ---
 
     def _dispatch(
@@ -1396,6 +1473,7 @@ class RunnerEngine:
             and (it.action_label != "approved" or item_key(it.repo, it.number) in reasons)
         ]
         self._publish_queue(state, remaining, reasons)
+        self._send_escalation_emails(config, state, polled)
         with self._lock:
             self._refresh_status(state)
             self._persist(state)
