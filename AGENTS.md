@@ -119,6 +119,8 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
 - `gh api` refuses job logs that contain colour codes unless given `--allow-escape-sequences`. Older `gh` lacks the flag, so `runner/github_ops.py` falls back without it.
 - PR and issue comments go to `gh` on stdin (`--body-file -`), because CI log excerpts are too long and too oddly quoted for a Windows command line.
 - Replacing `config.json`/`state.json` can hit a brief `PermissionError` on Windows while the other process reads it, so the atomic write retries.
+- The live services run from `C:\dev\maker_checker` itself, and the dashboard reads its static files from disk on every request. Switching that folder to a feature branch serves unmerged pages at once, and a task restart would run unmerged code. Build in a worktree, or switch back to `master` straight after.
+- To look at the dashboard with made-up data, set `MAKERCHECKER_HOME` to a temp folder and run `python -m dashboard --port 8896`. `seeded()` in `tests/test_urgency.py` gives realistic quota snapshots.
 - A quota result is thrown away if the `agy` login changed during the check, so figures never land on the wrong account.
 - A poll skips an item whose session ended after that poll's listing began, because its labels may be stale. In tests, wait for the slot thread to end before polling again.
 - Tests about parking must limit `agent_pool` to the pair under test, or the pool picks another account instead.
@@ -177,13 +179,13 @@ Code: `runner/urgency.py`, used by both the runner and the dashboard.
 
 ## Where work picks up next
 
-- **Quota urgency** is live since 2026-12-30, but no item has been claimed with it yet. Check that the first `account_claimed` log line names the account badged "Use next".
+- **Quota urgency** is live since 2026-12-30, but no item has been claimed with it yet. Check that the first `account_claimed` log line names the account badged "Use next" as maker. If Antigravity is open, an item that picks an agy account other than the logged-in one waits until it is closed.
 
 0. **Watch the new runner's first real work** (live since 2026-12-30, no real item has run on it yet): the first `CI_PENDING` item, the first automatic CI re-run, and the first two parallel sessions.
    - When deploying runner changes: queue empty, `git pull`, then right away rerun both tasks. `MAKER.md` is read from disk at each launch, so an old runner must not keep running with a new file.
    - Pre-deploy copies of state and config are in `C:\Users\nickw\makerchecker\*.pre-slots-20261230.json`; delete once the new runner is trusted.
    - `lift_log_native`'s iOS workflow was failing on `master` on 2026-12-29. Until it passes, items there that wait on it will be sent back to the maker and end in `needs-nick`.
-   - Leftovers from the build, safe to remove (everything is in `786dbf3`): worktree `.claude/worktrees/slots` and branch `feat/parallel-slots-ci-pending`, local and on GitHub.
+   - Leftovers from the build, safe to remove (everything is in `786dbf3`): worktree `.claude/worktrees/slots` and branch `feat/parallel-slots-ci-pending`, local and on GitHub. Also branch `feat/quota-urgency`, local and on GitHub (squash-merged as `b24e46a`).
 1. **Both services are already running windowless on this laptop** via Windows Scheduled Tasks (`MakerChecker-Dashboard` at `http://127.0.0.1:8895` and `MakerChecker-Runner` polling every 3 minutes). Rerunning either in Task Scheduler kills the old PID and starts a fresh instance.
 2. **Remaining Phase 6 guardrail drills & Phase 5 confirmation**:
    - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks). Since 2026-12-30 a new item only parks when every account in `agent_pool` is low.
