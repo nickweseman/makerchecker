@@ -115,6 +115,13 @@
     return currentState.accounts[id].label;
   }
 
+  function agentFamily(id) {
+    if (!id) return "";
+    const meta = currentState?.accounts?.[id];
+    if (meta && meta.provider) return meta.provider;
+    return id.startsWith("agy:") ? "agy" : id.split(":")[0];
+  }
+
   function ghIssueUrl(repo, num, isPr = false) {
     return `https://github.com/${repo}/${isPr ? "pull" : "issues"}/${num}`;
   }
@@ -293,8 +300,8 @@
   function updateSameModelWarning() {
     const m = $("makerSelect").value;
     const c = $("checkerSelect").value;
-    const bothAgy = m.startsWith("agy:") && c.startsWith("agy:");
-    $("sameModelWarning").classList.toggle("hidden", !bothAgy);
+    const sameFamily = Boolean(m && c && m !== c && agentFamily(m) === agentFamily(c));
+    $("sameModelWarning").classList.toggle("hidden", !sameFamily);
     $("saveAssignmentBtn").disabled = m === c;
   }
 
@@ -425,12 +432,15 @@
     const activeAgyId = st.active_agy_account ? `agy:${st.active_agy_account}` : null;
     const urgency = st.quota_urgency || {};
     const byUrgency = st.urgency_order || agents;
+    const poolSet = new Set(st.config.agent_pool || []);
     const topRate = Math.max(0, ...byUrgency.map((id) => (urgency[id] ? urgency[id].pct_per_hour : 0)));
     $("quotaGrid").innerHTML = byUrgency
       .map((id, i) => {
         const meta = st.accounts[id] || {};
         const q = st.quotas ? st.quotas[id] : null;
-        const isActive = id === "claude" || id === activeAgyId;
+        const isStandalone = meta.provider !== "agy";
+        const isActive = isStandalone || id === activeAgyId;
+        const inPool = poolSet.has(id);
         const body = renderQuota(q, (st.quota_status || {})[id] || { never_checked: !q });
         return `
           <div class="quota-card ${isActive ? "active-card" : ""}" data-agent="${escapeHtml(id)}">
@@ -438,13 +448,17 @@
               <span class="quota-name" title="${escapeHtml(meta.label || id)}">${escapeHtml(meta.label || id)}</span>
               ${
                 isActive
-                  ? `<span class="pill pill-ok pill-xs"><span class="dot"></span>${id === "claude" ? "Signed in" : "Active login"}</span>`
+                  ? `<span class="pill pill-ok pill-xs"><span class="dot"></span>${isStandalone ? "Signed in" : "Active login"}</span>`
                   : `<span class="pill pill-muted pill-xs">Inactive login</span>`
               }
             </div>
             ${renderUrgency(urgency[id], q, i + 1, topRate, id === st.use_next)}
             <div class="clock-note ${meta.severity === "warn" ? "warn" : ""}">${escapeHtml(meta.clock_note || "")}</div>
             ${body}
+            <label class="pool-toggle">
+              <input type="checkbox" data-pool-agent="${escapeHtml(id)}" ${inPool ? "checked" : ""} />
+              <span>In rotation pool</span>
+            </label>
           </div>`;
       })
       .join("");
@@ -674,6 +688,31 @@
       showBanner("Assignment saved to config.json (applies to next PR).", "ok");
     } catch (err) {
       showBanner(err.message, "err");
+    }
+  });
+
+  $("quotaGrid").addEventListener("change", async (e) => {
+    const input = e.target.closest("[data-pool-agent]");
+    if (!input || !currentState) return;
+    const id = input.getAttribute("data-pool-agent");
+    const nextPool = (currentState.valid_agents || []).filter((a) => {
+      if (a === id) return input.checked;
+      return (currentState.config.agent_pool || []).includes(a);
+    });
+    clearBanner();
+    input.disabled = true;
+    try {
+      const st = await apiFetch("/api/config", {
+        method: "POST",
+        body: JSON.stringify({ agent_pool: nextPool }),
+      });
+      renderState(st);
+      showBanner(`${agentLabel(id)} ${input.checked ? "added to" : "removed from"} rotation pool.`, "ok");
+    } catch (err) {
+      input.checked = !input.checked;
+      showBanner(err.message, "err");
+    } finally {
+      input.disabled = false;
     }
   });
 

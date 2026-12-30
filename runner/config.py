@@ -21,6 +21,16 @@ VALID_AGENTS = (
     "agy:trumpernickel2@yahoo.com",
     "agy:controlman756@gmail.com",
     "agy:nick.weseman@gmail.com",
+    "grok",
+)
+
+DEFAULT_GROK_MODEL = "grok-4.7"
+# Included in the Grok Build Premium pool; third-party models bill at API list price and are forbidden.
+INCLUDED_GROK_MODELS = (
+    "grok-4.7",
+    "grok-4.6",
+    "grok-4.5",
+    "composer-2.5",
 )
 
 VALID_MODES = ("persistent", "round_robin")
@@ -29,6 +39,7 @@ VALID_MODES = ("persistent", "round_robin")
 ACCOUNT_EXPIRES_ON: dict[str, str] = {
     VALID_AGENTS[1]: "2027-01-15",
     VALID_AGENTS[2]: "2027-03-14",
+    "grok": "2027-01-13",
 }
 
 STATE_LABELS = {
@@ -139,6 +150,17 @@ def is_agy_agent(agent: str) -> bool:
     return agent.startswith("agy:")
 
 
+def agent_family(agent: str) -> str:
+    """Return the model family ('claude', 'agy', 'grok') for cross-family pairing and warnings."""
+    if is_agy_agent(agent):
+        return "agy"
+    if agent == "claude":
+        return "claude"
+    if agent == "grok":
+        return "grok"
+    return agent.split(":", 1)[0]
+
+
 def agy_email(agent: str) -> str:
     if not is_agy_agent(agent):
         raise ValueError(f"Not an agy agent: {agent}")
@@ -191,6 +213,8 @@ class RunnerConfig:
     quota_refresh_minutes: int = 60  # scheduled refresh of every account; 0 turns it off
     quota_refresh_requested_at: str = ""  # set by the dashboard's Refresh All button
     burn_warning_pct_per_hour: float = 2.0  # above this, quota will probably expire unused
+    grok_model: str = DEFAULT_GROK_MODEL
+    pool_migrated_agents: list[str] = field(default_factory=lambda: ["grok"])
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -224,6 +248,10 @@ class RunnerConfig:
             errors.append("quota_refresh_minutes must be 0 (off) or >= 15")
         if not self.burn_warning_pct_per_hour > 0:
             errors.append("burn_warning_pct_per_hour must be > 0")
+        if self.grok_model not in INCLUDED_GROK_MODELS:
+            errors.append(
+                f"Invalid grok_model '{self.grok_model}'. Must be an included model: {', '.join(INCLUDED_GROK_MODELS)}"
+            )
         return errors
 
     def to_dict(self) -> dict[str, Any]:
@@ -242,6 +270,8 @@ class RunnerConfig:
             "quota_refresh_minutes": self.quota_refresh_minutes,
             "quota_refresh_requested_at": self.quota_refresh_requested_at,
             "burn_warning_pct_per_hour": self.burn_warning_pct_per_hour,
+            "grok_model": self.grok_model,
+            "pool_migrated_agents": list(self.pool_migrated_agents),
         }
 
     @classmethod
@@ -262,6 +292,8 @@ class RunnerConfig:
             quota_refresh_minutes=int(data.get("quota_refresh_minutes", 60)),
             quota_refresh_requested_at=str(data.get("quota_refresh_requested_at") or ""),
             burn_warning_pct_per_hour=float(data.get("burn_warning_pct_per_hour", 2.0)),
+            grok_model=str(data.get("grok_model") or DEFAULT_GROK_MODEL),
+            pool_migrated_agents=[str(a) for a in data.get("pool_migrated_agents", [])],
         )
 
 
@@ -271,9 +303,17 @@ def load_config(home: Path | None = None) -> RunnerConfig:
     if raw is None:
         return RunnerConfig()
     cfg = RunnerConfig.from_dict(raw)
+    migrated = False
+    if "grok" not in cfg.pool_migrated_agents:
+        if "grok" not in cfg.agent_pool:
+            cfg.agent_pool.append("grok")
+        cfg.pool_migrated_agents.append("grok")
+        migrated = True
     errors = cfg.validate()
     if errors:
         raise ValueError("Invalid config.json: " + "; ".join(errors))
+    if migrated:
+        atomic_write_json(path, cfg.to_dict())
     return cfg
 
 

@@ -1,4 +1,4 @@
-"""Quota readers and preflight threshold checks for agy and Claude."""
+"""Quota readers and preflight threshold checks for agy, Claude, and Grok."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ AGY_MIN_5H_PCT = 20.0
 AGY_MIN_WEEKLY_PCT = 15.0
 CLAUDE_MIN_SESSION_PCT = 15.0
 CLAUDE_MIN_WEEKLY_PCT = 10.0
+GROK_MIN_WEEKLY_PCT = 15.0
 
 CLAIM_MAX_AGE_SECONDS = 15 * 60  # an account is never claimed on quota older than this
 
@@ -142,6 +143,75 @@ def clean_claude_env() -> dict[str, str]:
     env = os.environ.copy()
     env.pop("ANTHROPIC_API_KEY", None)
     return env
+
+
+def find_grok_exe() -> Path | None:
+    which = shutil.which("grok")
+    if which:
+        return Path(which)
+    candidate = Path.home() / ".grok" / "bin" / "grok.exe"
+    if candidate.exists():
+        return candidate
+    return None
+
+
+def clean_grok_env() -> dict[str, str]:
+    """Return process env with XAI_API_KEY unset so Grok bills the trial/Premium subscription pool."""
+    env = os.environ.copy()
+    env.pop("XAI_API_KEY", None)
+    return env
+
+
+def parse_grok_usage_json(raw_text: str) -> QuotaCheckResult:
+    """Parse `grok usage --json` output and apply threshold (weekly >= 15%)."""
+    data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        return QuotaCheckResult(agent="grok", ok=False, error="grok usage JSON was not an object")
+    if data.get("status") != "ok":
+        err = data.get("error") or data.get("message") or f"status={data.get('status')}"
+        return QuotaCheckResult(agent="grok", ok=False, error=f"grok usage error: {err}")
+    used = data.get("usedPercent")
+    if used is None or isinstance(used, bool) or not isinstance(used, (int, float)):
+        return QuotaCheckResult(agent="grok", ok=False, error="Missing numeric usedPercent in grok usage JSON")
+    remaining = max(0.0, min(100.0, 100.0 - float(used)))
+    reset = str(data.get("resetsAt") or "")
+    qw = QuotaWindow(
+        name="weekly",
+        remaining_pct=remaining,
+        reset_time=reset,
+        threshold_pct=GROK_MIN_WEEKLY_PCT,
+    )
+    return QuotaCheckResult(
+        agent="grok",
+        ok=qw.ok,
+        windows=[qw],
+        reset_time="" if qw.ok else reset,
+    )
+
+
+def check_grok_quota(timeout: int = 30) -> QuotaCheckResult:
+    exe = find_grok_exe()
+    if not exe:
+        return QuotaCheckResult(agent="grok", ok=False, error="grok.exe not found")
+    try:
+        proc = subprocess.run(
+            [str(exe), "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=clean_grok_env(),
+            stdin=subprocess.DEVNULL,
+            creationflags=NO_WINDOW,
+        )
+        if proc.returncode != 0 and not proc.stdout.strip():
+            return QuotaCheckResult(
+                agent="grok",
+                ok=False,
+                error=f"grok usage failed ({proc.returncode}): {proc.stderr.strip()}",
+            )
+        return parse_grok_usage_json(proc.stdout)
+    except Exception as exc:
+        return QuotaCheckResult(agent="grok", ok=False, error=str(exc))
 
 
 def parse_agy_usage_json(raw_text: str, agent: str) -> QuotaCheckResult:
@@ -378,6 +448,8 @@ def check_agy_quota(agent: str, allow_switch: bool = True, timeout: int = 30) ->
 def check_agent_quota(agent: str, allow_switch: bool = True) -> QuotaCheckResult:
     if agent == "claude":
         return check_claude_quota()
+    if agent == "grok":
+        return check_grok_quota()
     if is_agy_agent(agent):
         return check_agy_quota(agent, allow_switch=allow_switch)
     return QuotaCheckResult(agent=agent, ok=False, error=f"Unknown agent: {agent}")

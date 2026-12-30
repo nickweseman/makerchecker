@@ -30,7 +30,8 @@ def snap(agent: str, weekly: float, hours: float, short: float = 100.0, checked_
 def seeded(**kw) -> dict:
     """The accounts as seen on 2026-12-30."""
     return {"claude": snap("claude", 69.0, 95, 91.0, **kw), AGY1: snap(AGY1, 81.6, 94, 93.6, **kw),
-            AGY2: snap(AGY2, 43.8, 26, **kw), AGY3: snap(AGY3, 89.3, 94, **kw)}
+            AGY2: snap(AGY2, 43.8, 26, **kw), AGY3: snap(AGY3, 89.3, 94, **kw),
+            "grok": snap("grok", 50.0, 120, **kw)}
 
 
 class TestBurnMath(unittest.TestCase):
@@ -112,7 +113,7 @@ class TestDashboardUrgency(QuotaCase):
     def test_a1_controlman_is_use_next_with_the_highest_rate(self) -> None:
         p = self.payload(seeded())
         self.assertEqual(p["use_next"], AGY2)
-        self.assertEqual(p["urgency_order"], [AGY2, AGY3, AGY1, "claude"])
+        self.assertEqual(p["urgency_order"], [AGY2, AGY3, AGY1, "claude", "grok"])
         rates = {a: u["pct_per_hour"] for a, u in p["quota_urgency"].items()}
         self.assertEqual(max(rates, key=rates.get), AGY2)
         self.assertIn("Burn 1.7%/hr", p["quota_urgency"][AGY2]["text"])
@@ -156,6 +157,7 @@ class TestUrgencyClaims(QuotaCase):
     def test_a3_checker_uses_the_maker_family_when_the_other_is_low(self) -> None:
         snaps = seeded()
         snaps["claude"] = snap("claude", 5.0, 95)
+        snaps["grok"] = snap("grok", 5.0, 95)
         self.assertEqual(self.claim(snaps), {"maker": AGY2, "checker": AGY3})
 
     def test_a3_below_threshold_is_never_claimed_even_if_most_urgent(self) -> None:

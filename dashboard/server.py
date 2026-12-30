@@ -21,6 +21,7 @@ from runner.config import (
     VALID_MODES,
     RunnerConfig,
     WatchedRepo,
+    agent_family,
     atomic_write_json,
     get_config_path,
     get_home_dir,
@@ -67,6 +68,13 @@ ACCOUNT_METADATA: dict[str, dict[str, Any]] = {
         "clock_note": "Primary Google account",
         "expires_on": None,
         "severity": "ok",
+    },
+    "grok": {
+        "label": "Grok Build",
+        "provider": "grok",
+        "clock_note": "14-day Premium trial expires Jan 13, 2027 (Grok/Composer pool)",
+        "expires_on": ACCOUNT_EXPIRES_ON["grok"],
+        "severity": "warn",
     },
 }
 
@@ -175,6 +183,7 @@ class DashboardApp:
         gui_detector: Callable[[], accounts.GuiStatus] = accounts.detect_antigravity_gui,
         claude_quota_fn: Callable[[], quota.QuotaCheckResult] = quota.check_claude_quota,
         agy_quota_fn: Callable[[str, bool], quota.QuotaCheckResult] = quota.check_agy_quota,
+        grok_quota_fn: Callable[[], quota.QuotaCheckResult] | None = None,
     ):
         self.home = home or get_home_dir()
         self.gh = gh or GitHubClient()
@@ -184,6 +193,9 @@ class DashboardApp:
         self.gui_detector = gui_detector
         self.claude_quota_fn = claude_quota_fn
         self.agy_quota_fn = agy_quota_fn
+        if grok_quota_fn is None and claude_quota_fn is quota.check_claude_quota and agy_quota_fn is quota.check_agy_quota:
+            grok_quota_fn = quota.check_grok_quota
+        self.grok_quota_fn = grok_quota_fn
 
         self._lock = threading.Lock()
         self._repos_cache: list[dict[str, Any]] | None = None
@@ -233,7 +245,7 @@ class DashboardApp:
             refresh["waiting_for_runner"] = bool(requested) and requested != refresh.get("handled_request")
             refresh["interval_minutes"] = cfg.quota_refresh_minutes
 
-            same_model_warning = cfg.maker.startswith("agy:") and cfg.checker.startswith("agy:")
+            same_model_warning = agent_family(cfg.maker) == agent_family(cfg.checker)
             watched_out = []
             for wr in cfg.watched_repos:
                 d = wr.to_dict()
@@ -266,6 +278,7 @@ class DashboardApp:
                     "max_ci_fix_rounds": cfg.max_ci_fix_rounds,
                     "quota_refresh_minutes": cfg.quota_refresh_minutes,
                     "burn_warning_pct_per_hour": cfg.burn_warning_pct_per_hour,
+                    "grok_model": cfg.grok_model,
                 },
                 "same_model_warning": same_model_warning,
                 "next_assignment": next_pair,
@@ -295,19 +308,25 @@ class DashboardApp:
                 cfg.checker = str(body["checker"]).strip()
             if "mode" in body:
                 cfg.mode = str(body["mode"]).strip()
+            if "agent_pool" in body:
+                raw_pool = body["agent_pool"]
+                if not isinstance(raw_pool, list):
+                    raise ValueError("agent_pool must be a list of agent IDs")
+                cfg.agent_pool = list(dict.fromkeys(str(a).strip() for a in raw_pool if str(a).strip()))
             self._save_config(cfg)
         return self.get_dashboard_payload()
 
     def refresh_active_quotas(self) -> dict[str, Any]:
-        """Refresh Claude + currently active agy account ONLY (never switches accounts)."""
+        """Refresh Claude, Grok, and currently active agy account ONLY (never switches accounts)."""
         active_agy = self.active_agy_getter()
         c_res = self.claude_quota_fn().to_dict()
+        g_res = self.grok_quota_fn().to_dict() if self.grok_quota_fn is not None else None
         a_res = None
         if active_agy:
             a_key = f"agy:{active_agy}"
             a_res = self.agy_quota_fn(a_key, False).to_dict()
         with self._lock:
-            for key, res in (("claude", c_res), (f"agy:{active_agy}", a_res)):
+            for key, res in (("claude", c_res), ("grok", g_res), (f"agy:{active_agy}", a_res)):
                 if res is not None:
                     self._live_quotas[key] = quota.merge_snapshot(self._live_quotas.get(key), res)
         return self.get_dashboard_payload()
