@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
-from . import accounts, notify, quota
+from . import accounts, notify, quota, secrets_store, selfupdate
 from .config import (
     RunnerLock,
     configure_windowless_stdio,
@@ -84,8 +85,31 @@ def cmd_once(_args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    engine = RunnerEngine(home=get_home_dir(), alerts=notify.take_config_from_env())
+    engine = RunnerEngine(home=get_home_dir(), alerts=notify.take_config_from_env(), updater=selfupdate.Updater())
     engine.run_forever(replace=bool(getattr(args, "replace", False)))
+    return 0
+
+
+def cmd_secrets(args: argparse.Namespace) -> int:
+    """Reports names only. No subcommand prints a value."""
+    try:
+        if args.action == "list":
+            print(json.dumps({"folder": str(secrets_store.store_dir()), "apps": secrets_store.list_names()}, indent=2))
+        elif args.action == "set":
+            if args.from_env:
+                value = os.environ.get(args.from_env, "")
+            else:
+                value = secrets_store.read_clipboard()
+            secrets_store.set_value(args.app, args.name, value)
+            if not args.from_env:
+                secrets_store.clear_clipboard()
+            print(f"Stored {args.name} for {args.app}" + ("" if args.from_env else "; clipboard cleared"))
+        else:
+            secrets_store.put_in_cloudflare(args.app, args.names, pages=args.pages)
+            print(f"Set on {args.app}: {', '.join(args.names)}")
+    except secrets_store.SecretsError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     return 0
 
 
@@ -112,6 +136,19 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Run the continuous polling loop")
     p_run.add_argument("--replace", action="store_true", help="Terminate any existing runner PID before starting")
     p_run.set_defaults(func=cmd_run)
+
+    p_sec = sub.add_parser("secrets", help="Local secrets store (names only are ever shown)")
+    actions = p_sec.add_subparsers(dest="action", required=True)
+    actions.add_parser("list", help="Show which names are stored or missing, per app")
+    p_set = actions.add_parser("set", help="Store one value from the clipboard, then clear the clipboard")
+    p_set.add_argument("app")
+    p_set.add_argument("name")
+    p_set.add_argument("--from-env", metavar="VAR", help="Copy from this environment variable instead")
+    p_put = actions.add_parser("put", help="Set stored values as Cloudflare secrets through wrangler")
+    p_put.add_argument("app", help="Worker name, or Pages project name with --pages")
+    p_put.add_argument("names", nargs="+")
+    p_put.add_argument("--pages", action="store_true")
+    p_sec.set_defaults(func=cmd_secrets)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

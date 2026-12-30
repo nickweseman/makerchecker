@@ -64,11 +64,12 @@ for far less of his active time. "Mostly I am the limiting factor not the usage.
     PR's maker is next PR's checker and vice versa (accounts included, so
     agy-vs-agy swaps which account makes vs checks). Swap is based on the
     last PR assigned, regardless of that PR's outcome.
-  - Either way: no quota-based rerouting or auto-rotate. Changing the
+  - Changing the
     selectors or the mode applies to the next PR, never mid-PR.
 - agy MUST be part of the system (Nick, Dec 27, 2026).
 - Hard rules: maker != checker within a PR; roles stay fixed within a PR's
-  rounds (whoever made round 1 fixes round 2).
+  rounds (whoever made round 1 fixes round 2), unless that account runs out
+  of quota (see "Quota preflight").
 - Role instruction files (`MAKER.md` / `CHECKER.md`) are model-neutral; the
   same text is fed to either agent. Same evidence format either way.
   Runner has thin per-CLI adapters (`agy -p`, `claude -p`).
@@ -219,7 +220,8 @@ is the alarm clock + traffic cop. It contains no intelligence.
   a `needs-nick` PR, unsets `ANTHROPIC_API_KEY` so Claude bills the Pro
   subscription instead of API rates.
 - Merge gate + auto-merge: merges checker-`approved` PRs automatically
-  (Nick, Dec 27, 2026), and only those. This substitutes for branch
+  (Nick, Dec 27, 2026), and only those, and only when every check run on the
+  PR head has passed (Nick, 2026-12-30). This substitutes for branch
   protection, which GitHub Free does not offer on private repos
   (GitHub Pro $4/mo would unlock it; start without).
 - Logs every launch/result locally for audit.
@@ -227,13 +229,10 @@ is the alarm clock + traffic cop. It contains no intelligence.
 
 ## Quota preflight
 
-Before launching a round, the runner checks quota; short quota = wait for
-reset (PR comment noting the wait), not failure. NO auto-rotate (Nick,
-Dec 27, 2026): the runner never switches to another account on quota
-exhaustion on its own — account changes come only from Nick's dashboard
-selection, and a dashboard change mid-wait applies to the next PR, so a
-parked PR resumes on its original assignment after reset unless Nick
-explicitly reassigns it. Preflight BOTH sides before round 1 — starting a
+Before launching a round, the runner checks quota. If the account fails, the
+next agy account in pool order that passes takes over at once (Nick,
+2026-12-30, replacing the Dec 27 "wait, no auto-rotate" rule). The item waits,
+with a PR comment, only when no agy account can start. Preflight BOTH sides before round 1 — starting a
 maker round you can't afford to check wastes the most.
 
 - agy: `agy usage --json` — exact `remaining_fraction` / `reset_time` per
@@ -242,8 +241,8 @@ maker round you can't afford to check wastes the most.
 - Thresholds (Nick, Dec 27, 2026), applied per agent in either role:
   an agy round requires 5-hour >= 20% and weekly >= 15% remaining;
   a Claude round requires session >= 15% and weekly >= 10% remaining.
-  Always keep ~10% interactive reserve for Nick. Below threshold = park
-  until reset (no auto-rotate).
+  Always keep ~10% interactive reserve for Nick. Below threshold = move
+  to the next agy account; park only when none can start.
 - Cost model: issue size label (S/M/L) set at filing, refined by history —
   runner logs quota before/after each round.
 
@@ -256,10 +255,9 @@ maker round you can't afford to check wastes the most.
   tokens in third-party software, raw-model-proxy use, pooling/sharing.
   Nick's Dec 27 dashboard decision supersedes the original single-account
   rule: all three agy accounts are selectable, including agy-vs-agy.
-  Guardrail (Nick, Dec 27, 2026): no auto-rotate — the runner waits for
-  quota reset and never switches accounts on exhaustion on its own; account
-  changes come only from Nick's dashboard selection. Automated quota-driven
-  rotation is the pattern that risks pooling flags.
+  The Dec 27 "no auto-rotate" guardrail was dropped on 2026-12-30 (Nick).
+  Its reason still stands as a known risk: automated quota-driven rotation is
+  the pattern that risks pooling flags.
 - `agy` account = ambient credential state (no `--account` flag), set by
   `switch-agy.ps1` per the dashboard section above. Runner verifies the
   active account matches the dashboard selection before launching.
@@ -402,8 +400,8 @@ continue — Nick's standard phase-end handoff.
 - Assignment mode setting: Persistent (default) or Round robin.
 - Intake always straight-to-maker. Runner auto-merges on checker approval.
 - Quota thresholds: agy round 5h >=20% / weekly >=15%; Claude round
-  session >=15% / weekly >=10%; ~10% interactive reserve. Wait for reset,
-  no auto-rotate.
+  session >=15% / weekly >=10%; ~10% interactive reserve. (Its
+  "wait for reset, no auto-rotate" part was replaced on 2026-12-30.)
 - Repo watch list: dashboard dropdown of all Nick's repos; adding a repo
   makes the loop pick it up automatically (labels auto-created, Lift Log
   first).
@@ -443,3 +441,16 @@ Approved changes to this spec after the original design.
 - 2026-12-30 (Nick): escalation emails. The runner sends one email per
   `needs-nick` escalation through Cloudflare Email Sending. No per-PR,
   per-merge or digest email. Reason: escalations should reach Nick directly.
+- 2026-12-30 (Nick): rotate accounts on low quota. Replaces the Dec 27 "wait,
+  no auto-rotate" decision and the "no rotation mid-loop" part of the account
+  pool decision above. Reason: `index#1` waited for one account's reset while
+  two others were idle.
+- 2026-12-30 (Nick): CI-green merge gate. Checker approval alone no longer
+  merges. Reason: on 2026-12-29 a PR was merged while an iOS job on its head
+  had failed.
+- 2026-12-30 (Nick): the runner updates and restarts itself when idle. Reason:
+  merged runner code did not run until someone restarted it.
+- 2026-12-30 (Nick): makers get a least-privilege Cloudflare login and a local
+  secrets store. Work that is not live, or cannot be verified live, ends in
+  `needs-nick` with the exact blocker, never "merged, plus commands". Reason:
+  `warranty_tracker#1` was merged but not live.

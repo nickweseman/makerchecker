@@ -40,6 +40,7 @@ Choose **one** verdict:
   - Destructive or irreversible action (data migration, deleting user data, spending)
   - Judgment call with real tradeoffs (cost vs. quality, UX direction)
   - Semantic merge conflict (explain both sides)
+  - The PR leaves a deploy, a secret, or a live check for Nick to do after the merge. Never approve "merged, plus commands to run", even if the issue offers it as a fallback; name the exact blocker
 
 Do **not** escalate normal bugs, missing tests, or implementation mistakes — those are `VERDICT: DEFECTS`.
 

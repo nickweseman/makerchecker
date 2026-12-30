@@ -118,6 +118,81 @@ def inspect_run(gh: Any, repo: str, run: dict[str, Any]) -> RunReport:
     return report
 
 
+def _actions_run_id(check: dict[str, Any]) -> int:
+    """The workflow run behind a GitHub Actions check run, or 0 for checks of other apps."""
+    if (check.get("app") or {}).get("slug") != "github-actions":
+        return 0
+    m = re.search(r"/actions/runs/(\d+)", str(check.get("details_url") or check.get("html_url") or ""))
+    return int(m.group(1)) if m else 0
+
+
+@dataclass
+class GateResult:
+    """What the check runs on a PR head say about merging it."""
+
+    outcome: str  # "none", "pending", "green", "real", "capacity", "superseded", "other"
+    detail: str
+    reports: list[RunReport] = field(default_factory=list)  # runs that are not green
+
+
+def evaluate_checks(gh: Any, repo: str, sha: str) -> GateResult:
+    """Every check run on the commit must have ended in success, neutral or skipped.
+
+    Jobs of a workflow run that a newer run of the same workflow and event replaced are ignored.
+    """
+    checks = gh.list_check_runs(repo, sha)
+    if not checks:
+        return GateResult("none", "no check runs on this commit")
+
+    replaced: set[int] = set()
+    if any(_actions_run_id(c) and c.get("conclusion") not in _OK_CONCLUSIONS for c in checks):
+        newest: dict[tuple[Any, Any, Any], int] = {}
+        for run in sorted(gh.list_runs_for_sha(repo, sha), key=lambda r: -int(r["id"])):
+            key = (run.get("workflow_id"), run.get("event"), run.get("head_branch"))
+            if newest.setdefault(key, int(run["id"])) != int(run["id"]):
+                replaced.add(int(run["id"]))
+    checks = [c for c in checks if _actions_run_id(c) not in replaced]
+
+    def names(some: list[dict[str, Any]]) -> str:
+        return ", ".join(sorted({f"{c.get('name')} ({c.get('conclusion') or c.get('status')})" for c in some}))
+
+    waiting = [c for c in checks if c.get("status") != "completed"]
+    if waiting:
+        return GateResult("pending", names(waiting))
+    bad = [c for c in checks if c.get("conclusion") not in _OK_CONCLUSIONS]
+    if not bad:
+        return GateResult("green", f"{len(checks)} check run(s) passed")
+
+    reports: list[RunReport] = []
+    for run_id in sorted({_actions_run_id(c) for c in bad} - {0}):
+        run = gh.get_run(repo, run_id)
+        report = inspect_run(gh, repo, run) if run else None
+        if report and report.outcome == "pending":
+            return GateResult("pending", f"{report.name} (still finishing)")
+        if report and report.outcome != "green":
+            reports.append(report)
+            continue
+        # The run passes only because this job is continue-on-error. The gate still wants every check to pass
+        mine = [c for c in bad if _actions_run_id(c) == run_id]
+        problems = [JobProblem("real", int(c["id"]), str(c.get("name")), str(c.get("html_url") or ""),
+                               "(see log)", f"concluded '{c.get('conclusion')}'") for c in mine]
+        reports.append(RunReport(run_id, report.name if report else "workflow", report.url if report else "",
+                                 report.attempt if report else 1, 0, "real", problems))
+    for c in bad:
+        if _actions_run_id(c):
+            continue
+        output = c.get("output") or {}
+        detail = " ".join(f"{output.get('title') or ''} {output.get('summary') or ''}".split())[:500]
+        kind = "real" if c.get("conclusion") in _FAILED_STEP_CONCLUSIONS else "other"
+        url = str(c.get("details_url") or c.get("html_url") or "")
+        app = str((c.get("app") or {}).get("name") or "check")
+        # job_id 0: this app's log is not on GitHub, only behind the link
+        reports.append(RunReport(0, app, url, 1, 0, kind, [
+            JobProblem(kind, 0, str(c.get("name")), url, "", detail or f"concluded '{c.get('conclusion')}'")]))
+    kinds = {r.outcome for r in reports}
+    return GateResult(next(k for k in ("real", "other", "superseded", "capacity") if k in kinds), names(bad), reports)
+
+
 def log_excerpt(raw_log: str) -> str:
     """The lines leading up to the last failing command (GitHub marks each failure with ##[error])."""
     lines = [_LOG_TS_RE.sub("", _ANSI_RE.sub("", line)).rstrip() for line in raw_log.splitlines()]

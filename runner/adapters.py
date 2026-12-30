@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from . import secrets_store
 from .config import NO_WINDOW, get_repo_root, is_agy_agent
 from .quota import clean_claude_env, find_agy_exe, find_claude_exe
 
@@ -60,6 +62,9 @@ def build_maker_prompt(
     ]
     if pr_number is not None:
         parts.append(f"- **Existing PR:** `#{pr_number}`")
+    parts.append(f"- **Folder for `python -m runner secrets`:** `{get_repo_root()}` (run that command there; change nothing in it)")
+    if not secrets_store.maker_env():
+        parts.append("- **Cloudflare login:** none in this session. Work that needs one ends in `NEEDS-NICK`.")
     parts.append("\n### Issue Body\n\n" + (issue_body.strip() or "(empty)"))
     if conflict_notice:
         parts.append("\n### Merge Conflict Notice\n\n" + conflict_notice.strip())
@@ -129,7 +134,11 @@ def parse_ci_runs(text: str) -> list[int]:
 
 
 def build_cli_command(agent: str, role: str) -> tuple[list[str], dict[str, str] | None]:
-    """Build the verified stdin-based CLI command and env for agy or claude."""
+    """Build the verified stdin-based CLI command and env for agy or claude.
+
+    Only makers get the Cloudflare login: checkers are read-only and must not be able to deploy.
+    """
+    cloudflare = secrets_store.maker_env() if role == "maker" else {}
     if agent == "claude":
         exe = find_claude_exe()
         if not exe:
@@ -149,7 +158,7 @@ def build_cli_command(agent: str, role: str) -> tuple[list[str], dict[str, str] 
         else:
             # Checker is read-only + shell tests/gh comment; runner also verifies git status.
             cmd.extend(["--permission-mode", "bypassPermissions", "--disallowedTools", "Edit", "Write", "NotebookEdit"])
-        return cmd, clean_claude_env()
+        return cmd, {**clean_claude_env(), **cloudflare}
 
     if is_agy_agent(agent):
         exe = find_agy_exe()
@@ -164,7 +173,7 @@ def build_cli_command(agent: str, role: str) -> tuple[list[str], dict[str, str] 
             "--disable-slash-commands",
             "--dangerously-skip-permissions",
         ]
-        return cmd, None
+        return cmd, ({**os.environ, **cloudflare} if cloudflare else None)
 
     raise ValueError(f"Unsupported agent: {agent}")
 

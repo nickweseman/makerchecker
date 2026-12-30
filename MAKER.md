@@ -55,6 +55,15 @@ When the runtime context has a **CI Result to Address** section, your earlier pu
    - Push updated commits to `mc/issue-<n>` (use `--force-with-lease` if rebased).
    - Update the PR description's Acceptance Criteria Evidence Bundle so it reflects the latest proof, and post a concise PR comment (`gh pr comment`) mapping each fixed defect ID to what changed and the new verification output.
 
+## Live Work (Deploys, Secrets, Live Checks)
+
+A merged PR is not a live feature. **Never finish with "merged, plus commands for Nick to run"**, even if the issue offers that as a fallback.
+
+1. **Know how it deploys.** In most repos, a merge to the default branch deploys automatically (Cloudflare Pages or Workers Builds, including database migrations). Check the repo's `AGENTS.md`. Never deploy your unmerged branch to production unless the issue explicitly tells you to.
+2. **Do the setup yourself.** Your session normally has a Cloudflare login (`npx wrangler whoami`). Check that every secret the change needs exists, by name (`npx wrangler secret list --name <worker>`). Set a missing one from the PC's local store with `python -m runner secrets put <worker> <NAME>`, run from the folder given in the runtime context. Never print, log, or commit a value, and never ask for one in a comment.
+3. **`READY` is allowed** only when merging is the last step: the deploy is automatic, every needed secret exists, and every criterion you can prove before the merge is proven. Say in the PR how it goes live.
+4. **Otherwise finish with `NEEDS-NICK`.** This applies when a login or secret is missing, the deploy is not automatic, or a criterion asks for a live result that you cannot produce or observe. Keep the finished PR open, and name in the comment the exact blocker (which login, which secret name, which criterion), what already works, and the one thing Nick must do.
+
 ## Escalation (When to Stop)
 
 Do **not** guess or invent requirements if you hit any of these:
@@ -62,6 +71,7 @@ Do **not** guess or invent requirements if you hit any of these:
 - Scope change (adding or dropping a feature)
 - Destructive or irreversible action (data migration, deleting user data, spending money)
 - Semantic merge conflict with the default branch
+- A criterion that needs something live which you cannot do or cannot verify yourself (see **Live Work** below)
 
 If blocked by any of the above:
 1. Post a clear comment on the issue or PR explaining the exact blocker and the options for Nick.
@@ -108,7 +118,7 @@ Closes #<issue-number>
 
 Your final response to the runner MUST end with **exactly one** of these lines (plain text, no markdown, no extra text after it):
 
-- `MAKER_STATUS: READY` — PR opened/updated with passing verification and full evidence bundle.
+- `MAKER_STATUS: READY` — PR opened/updated with passing verification and full evidence bundle, and nothing is left for a person to run after the merge.
 - `MAKER_STATUS: CI_PENDING` — Pushed, PR open, and GitHub Actions still has to prove it. The lines just before it must be:
 
   ```text

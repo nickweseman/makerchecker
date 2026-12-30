@@ -103,7 +103,13 @@ class FakeGitHub:
     def comment(self, repo: str, kind: str, number: int, body: str) -> None:
         self.comments.append((repo, kind, number, body))
 
-    def squash_merge(self, repo: str, pr_number: int) -> None:
+    def list_check_runs(self, repo: str, sha: str) -> list[dict]:
+        return []
+
+    def has_active_workflows(self, repo: str) -> bool:
+        return False
+
+    def squash_merge(self, repo: str, pr_number: int, head_sha: str = "") -> None:
         self.merged.append((repo, pr_number))
 
 
