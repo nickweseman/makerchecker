@@ -21,6 +21,7 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - **Contract-file warning removed (approved by Nick 2026-12-29):** the dashboard and MCP no longer check for `SPEC.md`/`ACCEPTANCE.md`/`DECISIONS.md`/`STATUS.md` (`missing_contracts` is gone). The check ran only on add, was forgotten on restart, and reported every file missing when GitHub was unreachable. `MAKER.md` and `CHECKER.md` still read those files if present. `maker-checker-spec.md` was updated to match on 2026-12-29, at Nick's request (see its "Approved decisions" section).
 - **Known limitation while hosted on the laptop:** the public site and `/mcp` go down whenever the laptop sleeps (Cloudflare shows its own error page). Seen 2026-12-29: asleep 00:15-07:17 Central, no code fault, recovered on wake. Windows sleeps it after 3 idle minutes on battery, never on idle when plugged in. Lasting fix is the `home-pc` deploy ("Where work picks up next" #3).
 - **Known gaps (2026-12-29, nothing done yet):**
+  - The runner notices the Antigravity app, but not an `agy` that Nick starts himself on the command line. An hourly refresh or a claim could switch the login under it. Until fixed, set `quota_refresh_minutes: 0` and avoid queueing items during such a session. Found 2026-12-30 by reading `runner/accounts.py`; not seen happening.
   - Worktrees are cleaned up only when the runner merges the PR. If Nick merges or closes an item by hand, its folders stay under `C:\Users\nickw\makerchecker\worktrees\` until deleted. The old `repos\*__checker` clones are no longer used.
   - The agent account emails are in this public repo (`AGENTS.md`, the spec, `runner/config.py`, `dashboard/server.py`, tests, and git history), against the "no emails" rule. Cleanup not yet requested.
   - The first dashboard load after the laptop woke took over 30 seconds (cause not found). Later `/api/state` calls took about 1.4 seconds.
@@ -109,6 +110,16 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
 
 `in_flight` in `state.json` and the API is now just the first slot, kept for older readers. Use `slots`.
 
+### Gotchas found while building this (2026-12-30)
+
+- `gh api` refuses job logs that contain colour codes unless given `--allow-escape-sequences`. Older `gh` lacks the flag, so `runner/github_ops.py` falls back without it.
+- PR and issue comments go to `gh` on stdin (`--body-file -`), because CI log excerpts are too long and too oddly quoted for a Windows command line.
+- Replacing `config.json`/`state.json` can hit a brief `PermissionError` on Windows while the other process reads it, so the atomic write retries.
+- A quota result is thrown away if the `agy` login changed during the check, so figures never land on the wrong account.
+- A poll skips an item whose session ended after that poll's listing began, because its labels may be stale. In tests, wait for the slot thread to end before polling again.
+- Tests about parking must limit `agent_pool` to the pair under test, or the pool picks another account instead.
+- The five test modules are independent and can run at the same time, one process each.
+
 ## Quota freshness (since 2026-12-30)
 
 - **Spike (2026-12-30):** a quota check costs 0 tokens (`agy usage --json` 6 of 6, Claude `/usage` 2 of 2) and repeat checks did not move the percentages. Active agy about 3-5 s, inactive 8-12 s, Claude about 6 s.
@@ -154,6 +165,7 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
    - When deploying runner changes: queue empty, `git pull`, then right away rerun both tasks. `MAKER.md` is read from disk at each launch, so an old runner must not keep running with a new file.
    - Pre-deploy copies of state and config are in `C:\Users\nickw\makerchecker\*.pre-slots-20261230.json`; delete once the new runner is trusted.
    - `lift_log_native`'s iOS workflow was failing on `master` on 2026-12-29. Until it passes, items there that wait on it will be sent back to the maker and end in `needs-nick`.
+   - Leftovers from the build, safe to remove (everything is in `786dbf3`): worktree `.claude/worktrees/slots` and branch `feat/parallel-slots-ci-pending`, local and on GitHub.
 1. **Both services are already running windowless on this laptop** via Windows Scheduled Tasks (`MakerChecker-Dashboard` at `http://127.0.0.1:8895` and `MakerChecker-Runner` polling every 3 minutes). Rerunning either in Task Scheduler kills the old PID and starts a fresh instance.
 2. **Remaining Phase 6 guardrail drills & Phase 5 confirmation**:
    - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks). Since 2026-12-30 a new item only parks when every account in `agent_pool` is low.
