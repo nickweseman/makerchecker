@@ -506,9 +506,9 @@ class OAuthProvider:
                 if ":" in decoded:
                     cid, csec = decoded.split(":", 1)
                     if not client_id:
-                        client_id = cid
+                        client_id = urllib.parse.unquote_plus(cid)
                     if client_secret is None:
-                        client_secret = csec
+                        client_secret = urllib.parse.unquote_plus(csec)
             except Exception:
                 pass
         return client_id, client_secret
@@ -550,6 +550,9 @@ class OAuthProvider:
             expected_sig = hmac.new(key, signing_input, hashlib.sha256).digest()
             actual_sig = _b64url_decode(parts[2])
             if not hmac.compare_digest(expected_sig, actual_sig):
+                return None
+            header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+            if not isinstance(header, dict) or header.get("alg") != "HS256":
                 return None
             payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
             if not isinstance(payload, dict):
@@ -637,7 +640,11 @@ class OAuthProvider:
                     return 400, {"error": "invalid_grant", "error_description": "Client or redirect_uri mismatch"}
                 if not code_verifier:
                     return 400, {"error": "invalid_grant", "error_description": "Missing PKCE code_verifier"}
-                computed_challenge = _b64url_encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+                try:
+                    verifier_bytes = code_verifier.encode("ascii")
+                except UnicodeEncodeError:
+                    return 400, {"error": "invalid_grant", "error_description": "Invalid PKCE code_verifier"}
+                computed_challenge = _b64url_encode(hashlib.sha256(verifier_bytes).digest())
                 if not hmac.compare_digest(computed_challenge, rec["code_challenge"]):
                     return 400, {"error": "invalid_grant", "error_description": "PKCE verification failed"}
                 return 200, self._issue_token_pair(data, client["client_id"], rec["scopes"])

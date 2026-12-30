@@ -99,7 +99,8 @@ def build_body(repo: str, number: int, url: str, comments: list[dict[str, Any]])
     if notices:
         parts.append(f"Why it stopped:\n{_clip(notices[-1])}")
     if question:
-        charter = next((p for p in str(question["body"]).split("\n\n") if _CHARTER_RE.search(p)), "")
+        paragraphs = re.split(r"\r?\n\s*\r?\n", str(question.get("body") or ""))
+        charter = next((p for p in paragraphs if _CHARTER_RE.search(p)), "")
         if charter:
             parts.append(f"Why the orchestrator could not handle it:\n{charter.strip()}")
         posted = str(question.get("createdAt") or "")
@@ -162,5 +163,6 @@ def _api_errors(exc: urllib.error.HTTPError) -> str:
 
 def _redact(config: AlertConfig, text: str) -> str:
     for secret in (config.token, config.to_email):
-        text = text.replace(secret, "[redacted]")
+        if secret:
+            text = text.replace(secret, "[redacted]")
     return text

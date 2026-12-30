@@ -6,6 +6,8 @@
   const isSettingUp = (w) => w.labels_status === "running" || w.clone_status === "cloning";
   let activeLogFilter = "all";
   let bannerTimer = null;
+  let assignmentDirty = false;
+  let lastAgentOptionsHtml = "";
 
   const $ = (id) => document.getElementById(id);
 
@@ -93,8 +95,12 @@
 
   function formatElapsed(iso) {
     if (!iso) return "";
-    const ms = Date.now() - new Date(iso).getTime();
-    if (Number.isNaN(ms) || ms < 0) return "";
+    let ms = Date.now() - new Date(iso).getTime();
+    if (Number.isNaN(ms)) return "";
+    if (ms < 0) {
+      if (ms > -5000) ms = 0;
+      else return "";
+    }
     const sec = Math.floor(ms / 1000);
     if (sec < 60) return `${sec}s`;
     const min = Math.floor(sec / 60);
@@ -182,11 +188,13 @@
       })
       .join(" ");
     const url = ghIssueUrl(w.repo, w.number, w.kind === "pr");
+    const waitingFor = formatElapsed(w.since);
+    const checkedAgo = formatElapsed(w.last_checked_at);
     return `
       <div class="parked-item">
         <div>
           <a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(key)}</a>
-          <span class="small muted">waiting ${escapeHtml(formatElapsed(w.since))}${w.last_checked_at ? ` · checked ${escapeHtml(formatElapsed(w.last_checked_at))} ago` : ""}</span>
+          <span class="small muted">${waitingFor ? `waiting ${escapeHtml(waitingFor)}` : "waiting"}${checkedAgo ? ` · checked ${escapeHtml(checkedAgo)} ago` : ""}</span>
           <div class="row-gap mt-8">${w.status === "green" ? `<span class="pill pill-ok pill-xs">CI green, fast-lane tests next</span>` : runs || `<span class="small muted">Looking for its CI runs…</span>`}</div>
         </div>
       </div>`;
@@ -381,16 +389,27 @@
     $("kpiReposValue").textContent = `${watched.length} ${watched.length === 1 ? "repo" : "repos"}`;
     $("kpiReposMeta").textContent = `Mode: ${st.config.mode === "round_robin" ? "Round robin" : "Persistent"}`;
 
-    // Selectors
+    // Selectors (keep unsaved edits intact across the 15s auto-refresh)
     const agents = st.valid_agents || [];
     const optionsHtml = agents
       .map((id) => `<option value="${escapeHtml(id)}">${escapeHtml(agentLabel(id))}</option>`)
       .join("");
-    $("makerSelect").innerHTML = optionsHtml;
-    $("checkerSelect").innerHTML = optionsHtml;
-    $("makerSelect").value = st.config.maker;
-    $("checkerSelect").value = st.config.checker;
-    $("modeSelect").value = st.config.mode;
+    if (optionsHtml !== lastAgentOptionsHtml) {
+      const prevMaker = $("makerSelect").value;
+      const prevChecker = $("checkerSelect").value;
+      $("makerSelect").innerHTML = optionsHtml;
+      $("checkerSelect").innerHTML = optionsHtml;
+      lastAgentOptionsHtml = optionsHtml;
+      if (assignmentDirty) {
+        $("makerSelect").value = prevMaker;
+        $("checkerSelect").value = prevChecker;
+      }
+    }
+    if (!assignmentDirty) {
+      $("makerSelect").value = st.config.maker;
+      $("checkerSelect").value = st.config.checker;
+      $("modeSelect").value = st.config.mode;
+    }
     updateSameModelWarning();
 
     // Next / Last assignment
@@ -607,8 +626,17 @@
 
   // Event listeners
   $("bannerClose")?.addEventListener("click", clearBanner);
-  $("makerSelect").addEventListener("change", updateSameModelWarning);
-  $("checkerSelect").addEventListener("change", updateSameModelWarning);
+  $("makerSelect").addEventListener("change", () => {
+    assignmentDirty = true;
+    updateSameModelWarning();
+  });
+  $("checkerSelect").addEventListener("change", () => {
+    assignmentDirty = true;
+    updateSameModelWarning();
+  });
+  $("modeSelect").addEventListener("change", () => {
+    assignmentDirty = true;
+  });
   $("repoSearchInput").addEventListener("input", renderRepoDropdown);
 
   $("swapAgentsBtn")?.addEventListener("click", () => {
@@ -616,6 +644,7 @@
     const c = $("checkerSelect").value;
     $("makerSelect").value = c;
     $("checkerSelect").value = m;
+    assignmentDirty = true;
     updateSameModelWarning();
   });
 
@@ -640,6 +669,7 @@
           mode: $("modeSelect").value,
         }),
       });
+      assignmentDirty = false;
       renderState(st);
       showBanner("Assignment saved to config.json (applies to next PR).", "ok");
     } catch (err) {

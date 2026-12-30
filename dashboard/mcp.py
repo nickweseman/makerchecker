@@ -569,10 +569,16 @@ class MCPDispatcher:
     def _execute_tool(self, name: str, args: dict[str, Any]) -> Any:
         if name == "get_status":
             payload = self.app.get_dashboard_payload()
-            log_lines = int(args.get("log_lines", 25))
+            raw_lines = args.get("log_lines")
+            log_lines = 25 if raw_lines is None else int(raw_lines)
             log_lines = max(0, min(200, log_lines))
-            tail = payload.get("log_tail") or []
-            payload["log_tail"] = tail[-log_lines:] if log_lines > 0 else []
+            if log_lines == 0:
+                payload["log_tail"] = []
+            elif log_lines > 50:
+                payload["log_tail"] = self.app.get_log_tail(log_lines)
+            else:
+                tail = payload.get("log_tail") or []
+                payload["log_tail"] = tail[-log_lines:]
             return payload
 
         if name == "get_queue":
@@ -589,7 +595,8 @@ class MCPDispatcher:
             }
 
         if name == "get_logs":
-            limit = max(1, min(200, int(args.get("limit", 50))))
+            raw_limit = args.get("limit")
+            limit = max(1, min(200, 50 if raw_limit is None else int(raw_limit)))
             event_filter = str(args.get("event") or "").strip().lower()
             entries = self.app.get_log_tail(200 if event_filter else limit)
             if event_filter:

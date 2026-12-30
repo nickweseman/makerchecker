@@ -275,10 +275,12 @@ class RunnerEngine:
                 continue
             polled.add(wr.repo)
 
+            seen_preexisting: set[str] = set()
             for it in items:
                 key = item_key(it.repo, it.number)
                 with self._lock:
                     if self._is_preexisting_unconfirmed(wr, it):
+                        seen_preexisting.add(key)
                         parked[key] = {
                             "repo": it.repo,
                             "kind": "preexisting",
@@ -292,6 +294,11 @@ class RunnerEngine:
                     if key in parked and parked[key].get("kind") == "preexisting":
                         del parked[key]
                 entries.append((wr, it))
+
+            with self._lock:
+                for key, p in list(parked.items()):
+                    if p.get("kind") == "preexisting" and p.get("repo") == wr.repo and key not in seen_preexisting:
+                        del parked[key]
 
         # Fast lane first, then the repo served longest ago, then oldest label
         served = state.setdefault("repo_served", {})
@@ -464,22 +471,30 @@ class RunnerEngine:
 
     def _rotate(
         self, config: RunnerConfig, state: dict[str, Any], agent: str, status: str, detail: str, other: str
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, str]:
         """The first other agy account in pool order that passes its quota check.
 
-        Returns (account, ""), ("", why to look again next poll) or ("", "") when there is none.
-        `other` is the item's other role, which must stay on a different account.
+        Returns (account, "", ""), ("", why, "busy"|"gui") when a candidate is temporarily blocked,
+        or ("", "", "") when there is none. `other` is the item's other role, which must stay on
+        a different account.
         """
-        wait = ""
+        busy = ""
+        gui = ""
         for candidate in config.agent_pool:
             if not is_agy_agent(candidate) or candidate in (agent, other):
                 continue
             found, note = self._locked_quota(state, candidate)
             if found == "ok":
-                return candidate, ""
-            if found in ("busy", "gui"):
-                wait = wait or note
-        return "", wait
+                return candidate, "", ""
+            if found == "busy":
+                busy = busy or note
+            elif found == "gui":
+                gui = gui or note
+        if busy:
+            return "", busy, "busy"
+        if gui:
+            return "", gui, "gui"
+        return "", "", ""
 
     def _park(
         self,
@@ -551,8 +566,10 @@ class RunnerEngine:
                 if status == "ok":
                     continue
                 other = locked.get("checker" if role == "maker" else "maker")
-                replacement, wait = self._rotate(config, state, agent, status, detail, str(other or ""))
+                replacement, wait, wait_kind = self._rotate(config, state, agent, status, detail, str(other or ""))
                 if wait:
+                    if wait_kind == "gui":
+                        return None, self._park(state, hist_key, item, "gui", wait, assignment=locked)
                     return None, wait
                 if not replacement:
                     reason = (
@@ -594,6 +611,7 @@ class RunnerEngine:
                 results: dict[str, tuple[str, str]] = {}
                 low: list[str] = []
                 busy = ""
+                gui = ""
                 while candidates:
                     agent = min(candidates, key=rank)
                     if agent not in results:
@@ -608,8 +626,10 @@ class RunnerEngine:
                         break
                     if status == "low":
                         low.append(agent + (f" (resets {detail})" if detail else ""))
-                    elif agent == first and status == "gui":
-                        return None, self._park(state, hist_key, item, "gui", detail)
+                    elif status == "gui":
+                        if agent == first:
+                            return None, self._park(state, hist_key, item, "gui", detail)
+                        gui = gui or detail
                     elif agent == first and status == "busy":
                         return None, detail
                     elif status == "error":
@@ -619,6 +639,8 @@ class RunnerEngine:
                 else:
                     if busy:
                         return None, busy
+                    if gui:
+                        return None, self._park(state, hist_key, item, "gui", gui)
                     return None, self._park(
                         state, hist_key, item, "quota",
                         f"No {role} account is above its quota threshold: {', '.join(low)}",
@@ -664,6 +686,8 @@ class RunnerEngine:
                 try:
                     restored = self.agy.release()
                     if restored:
+                        if restored[1]:
+                            self._set(state.setdefault("quota_refresh", {}), restore_to=None, restore_from=None)
                         self._log(
                             state, "account_restored", f"Restored agy account to {restored[0]}: {restored[1]}",
                             restored=restored[1],
@@ -719,12 +743,12 @@ class RunnerEngine:
 
     # --- merge gate ---
 
-    def _handle_approved_pr(self, state: dict[str, Any], item: QueueItem) -> str:
-        """Merge, or send a conflict back to the maker. Returns "" or why it must wait."""
+    def _handle_approved_pr(self, state: dict[str, Any], item: QueueItem) -> tuple[bool, str]:
+        """Merge, or send a conflict back to the maker. Returns (did_merge, why it must wait)."""
         pr = self.gh.get_pr(item.repo, item.number)
         labels = [l["name"] for l in pr.get("labels", [])]
         if pr.get("state") != "OPEN" or "approved" not in labels or "needs-nick" in labels:
-            return ""
+            return False, ""
 
         mergeable = str(pr.get("mergeable") or "UNKNOWN").upper()
         linked_issue = extract_linked_issue(str(pr.get("body") or ""), str(pr.get("headRefName") or ""))
@@ -734,7 +758,7 @@ class RunnerEngine:
             head = str(pr.get("headRefOid") or "")
             blocked = self._ci_gate(state, item, hist_key, linked_issue or item.number, head)
             if blocked is not None:
-                return blocked
+                return False, blocked
             self._log(state, "auto_merge", f"Squash-merging approved PR {item.repo}#{item.number}", head=head)
             self.gh.squash_merge(item.repo, item.number, head)
             with self._lock:
@@ -749,7 +773,7 @@ class RunnerEngine:
                     self._log(state, "worktrees_removed", f"Cleaned up {hist_key}: {', '.join(removed)}")
             except Exception as exc:
                 self._log(state, "error", f"Could not clean up worktrees of {hist_key}: {exc}")
-            return ""
+            return True, ""
 
         if mergeable == "CONFLICTING":
             self._log(
@@ -768,11 +792,11 @@ class RunnerEngine:
             )
             self.gh.flip_label(item.repo, "pr", item.number, "approved", "needs-maker")
             self._persist(state)
-            return ""
+            return False, ""
 
         # UNKNOWN -> GitHub still computing mergeability; check again next cycle
         self._log(state, "merge_pending", f"PR {item.repo}#{item.number} mergeability is {mergeable}; waiting.")
-        return "Waiting for GitHub to work out whether it can merge"
+        return False, "Waiting for GitHub to work out whether it can merge"
 
     def _ci_gate(self, state: dict[str, Any], item: QueueItem, hist_key: str, issue_number: int, head: str) -> str | None:
         """Checker approval is not enough: every check run on the PR head must have passed.
@@ -802,9 +826,11 @@ class RunnerEngine:
             return f"Waiting for CI before merging: {result.detail}"
 
         # Same shape as a CI watch, so the capacity re-run and escalation code is shared
+        with self._lock:
+            gate_reruns = hist.setdefault("gate_reruns", {})
         watch = {
             "repo": item.repo, "kind": "pr", "number": item.number, "issue_number": issue_number, "label": "approved",
-            "reruns": hist.setdefault("gate_reruns", {}),
+            "reruns": gate_reruns,
         }
         if result.outcome == "capacity":
             for report in result.reports:
@@ -940,8 +966,13 @@ class RunnerEngine:
             slot=entry["slot"],
         )
 
-        if not result.ok or status == "NEEDS-NICK":
-            reason = result.error or "Maker escalated with MAKER_STATUS: NEEDS-NICK"
+        if not result.ok or status in ("NEEDS-NICK", None):
+            if not result.ok:
+                reason = result.error or "Maker session failed"
+            elif status == "NEEDS-NICK":
+                reason = "Maker escalated with MAKER_STATUS: NEEDS-NICK"
+            else:
+                reason = "Maker finished without a valid final MAKER_STATUS line"
             self.gh.comment(item.repo, item.kind, item.number, f"Runner escalation after Maker round: {reason}")
             self.gh.flip_label(item.repo, item.kind, item.number, "needs-maker", "needs-nick")
             self._log(state, "worktree_preserved", f"{hist_key} -> needs-nick; worktree kept at {cwd}")
@@ -1128,17 +1159,26 @@ class RunnerEngine:
         if by_outcome["real"]:
             return self._requeue_after_ci_failure(config, state, key, watch, by_outcome["real"])
         if by_outcome["superseded"]:
-            # A newer run of the same workflow replaced this one; follow the newest
+            # A newer run of the same workflow replaced this one; follow the newest per workflow
+            old_by_wf: dict[int, int] = {}
+            for r in by_outcome["superseded"]:
+                old_by_wf[r.workflow_id] = max(old_by_wf.get(r.workflow_id, 0), r.run_id)
             old = {r.run_id for r in by_outcome["superseded"]}
-            workflows = {r.workflow_id for r in by_outcome["superseded"]}
-            newer = [
-                int(r["id"]) for r in self.gh.list_runs_for_sha(repo, head)
-                if int(r.get("workflow_id") or 0) in workflows and int(r["id"]) > max(old)
-            ][:1]
-            if newer:
-                self._set(watch, run_ids=[i for i in watch["run_ids"] if i not in old and i not in newer] + newer)
+            newer_by_wf: dict[int, int] = {}
+            for run in self.gh.list_runs_for_sha(repo, head):
+                wf = int(run.get("workflow_id") or 0)
+                rid = int(run["id"])
+                if wf in old_by_wf and rid > old_by_wf[wf]:
+                    if not run.get("head_branch") or run.get("head_branch") == watch["branch"]:
+                        newer_by_wf[wf] = max(newer_by_wf.get(wf, 0), rid)
+            if newer_by_wf:
+                replaced_old = {r.run_id for r in by_outcome["superseded"] if r.workflow_id in newer_by_wf}
+                newer = list(newer_by_wf.values())
+                self._set(watch, run_ids=[i for i in watch["run_ids"] if i not in replaced_old and i not in newer] + newer)
                 self._persist(state)
-                return False
+                if len(replaced_old) == len(old):
+                    return False
+                by_outcome["superseded"] = [r for r in by_outcome["superseded"] if r.run_id not in replaced_old]
         blocked = by_outcome["other"] + by_outcome["superseded"]
         if blocked:
             return self._escalate_ci(
@@ -1168,12 +1208,12 @@ class RunnerEngine:
                 f"{ci.MAX_CAPACITY_RERUNS} automatic re-runs. This is not a code failure.\n\n{evidence}\n"
                 f"- attempt {report.attempt}: {jobs}: {report.problems[0].detail}",
             )
+        self.gh.rerun_failed_jobs(watch["repo"], report.run_id)
         with self._lock:
             tries["count"] += 1
             tries["evidence"].append(f"attempt {report.attempt}: {jobs}: {report.problems[0].detail}")
-            self._persist(state)
-        self.gh.rerun_failed_jobs(watch["repo"], report.run_id)
-        self._set(tries, attempt=report.attempt, requested_at=utc_now_iso())
+            tries["attempt"] = report.attempt
+            tries["requested_at"] = utc_now_iso()
         self._log(state, "ci_capacity_rerun",
                   f"{key}: re-running jobs GitHub never started in run {report.run_id} ({jobs}), "
                   f"try {tries['count']}/{ci.MAX_CAPACITY_RERUNS}")
@@ -1230,6 +1270,7 @@ class RunnerEngine:
                 self._log(state, "ci_green", f"{key}: CI green but no PR yet; re-queued for the maker to open it")
             return False
         self._set(hist, ci_failures=0, ci_no_pr=False)
+        self._set(watch, pr_number=number)
         links = ", ".join(f"[{r.name}]({r.url})" for r in reports)
         self._log(state, "ci_green", f"{key}: all watched CI runs passed on {watch['head_sha'][:7]}")
         self.gh.comment(watch["repo"], "pr", number, f"Runner: CI is green on `{watch['head_sha'][:7]}`: {links}")
@@ -1315,6 +1356,7 @@ class RunnerEngine:
         checker = entry["locked_assignment"]["checker"]
         default_branch = self.gh.get_default_branch(item.repo)
         pr_data = self.gh.get_pr(item.repo, item.number)
+        initial_comment_count = len(pr_data.get("comments") or [])
         head_branch = str(pr_data.get("headRefName") or item.head_branch)
         self._set(entry, branch=head_branch)
         linked_issue = extract_linked_issue(str(pr_data.get("body") or item.body), head_branch)
@@ -1358,11 +1400,16 @@ class RunnerEngine:
 
         verdict = adapters.parse_verdict(result.response_text)
         if verdict is None:
-            # Fallback: check the most recent PR comment in case the checker posted it there
+            # Fallback: check PR comments added during this round (ignoring runner notices)
             refreshed = self.gh.get_pr(item.repo, item.number)
-            comments = refreshed.get("comments") or []
-            if comments:
-                verdict = adapters.parse_verdict(str(comments[-1].get("body") or ""))
+            new_comments = (refreshed.get("comments") or [])[initial_comment_count:]
+            for c in reversed(new_comments):
+                body = str(c.get("body") or "")
+                if body.startswith("Runner"):
+                    continue
+                verdict = adapters.parse_verdict(body)
+                if verdict is not None:
+                    break
 
         self._log(
             state,
@@ -1521,9 +1568,10 @@ class RunnerEngine:
             elif item.repo in merged:
                 reasons[key] = "Merges one PR per repo per poll"
             else:
-                merged.add(item.repo)
                 try:
-                    reason = self._handle_approved_pr(state, item)
+                    did_merge, reason = self._handle_approved_pr(state, item)
+                    if did_merge:
+                        merged.add(item.repo)
                     if reason:
                         reasons[key] = reason
                 except Exception as exc:

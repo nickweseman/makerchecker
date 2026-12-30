@@ -10,6 +10,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 from .config import NO_WINDOW, get_home_dir, read_json
@@ -71,9 +73,26 @@ def set_value(app: str, name: str, value: str, home: Path | None = None) -> None
     path = _app_path(app, home)
     ensure_store(home)
     values = {**read_app(app, home), name: value}
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text("".join(f"{k}={v}\n" for k, v in sorted(values.items())), encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write("".join(f"{k}={v}\n" for k, v in sorted(values.items())))
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(10):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def list_names(home: Path | None = None) -> dict[str, dict[str, str]]:
@@ -116,12 +135,19 @@ def put_in_cloudflare(app: str, names: list[str], pages: bool = False, home: Pat
     npx = shutil.which("npx")
     if not npx:
         raise SecretsError("npx was not found on PATH")
+    maker = maker_env(home)
     for name in names:
         target = ["pages", "secret", "put", name, "--project-name", app] if pages else ["secret", "put", name, "--name", app]
-        proc = subprocess.run(
-            [npx, "--yes", "wrangler", *target], input=values[name], capture_output=True, text=True, encoding="utf-8",
-            errors="replace", env={**os.environ, **maker_env(home)}, creationflags=NO_WINDOW,
-        )
+        try:
+            proc = subprocess.run(
+                [npx, "--yes", "wrangler", *target], input=values[name], capture_output=True, text=True, encoding="utf-8",
+                errors="replace", env={**os.environ, **maker}, timeout=120, creationflags=NO_WINDOW,
+            )
+        except subprocess.TimeoutExpired:
+            raise SecretsError(f"wrangler timed out while setting {name} on {app}") from None
         if proc.returncode:
-            detail = (proc.stderr or proc.stdout).replace(values[name], "<value>").strip()[-600:]
-            raise SecretsError(f"wrangler could not set {name} on {app}: {detail}")
+            detail = proc.stderr or proc.stdout
+            for secret in (values[name], maker.get("CLOUDFLARE_API_TOKEN", "")):
+                if secret:
+                    detail = detail.replace(secret, "<value>")
+            raise SecretsError(f"wrangler could not set {name} on {app}: {detail.strip()[-600:]}")

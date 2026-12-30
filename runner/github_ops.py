@@ -284,12 +284,12 @@ class GitHubClient:
         self._run([cmd, "comment", str(number), "--repo", repo, "--body-file", "-"], input_text=body)
 
     def create_issue(self, repo: str, title: str, body: str, labels: list[str] | None = None) -> dict[str, Any]:
-        args = ["issue", "create", "--repo", repo, "--title", title, "--body", body]
+        args = ["issue", "create", "--repo", repo, "--title", title, "--body-file", "-"]
         for lbl in labels or []:
             lbl = lbl.strip()
             if lbl:
                 args.extend(["--label", lbl])
-        out = self._run(args).strip()
+        out = self._run(args, input_text=body).strip()
         url = out.splitlines()[-1].strip() if out else ""
         number: int | None = None
         if "/issues/" in url:
@@ -359,7 +359,10 @@ class GitHubClient:
         runs: list[dict[str, Any]] = []
         page = 1
         while True:
-            raw = self._run(["api", f"repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page=100&page={page}"])
+            raw = self._run([
+                "api", "-X", "GET", f"repos/{repo}/commits/{sha}/check-runs",
+                "-f", "filter=latest", "-f", "per_page=100", "-f", f"page={page}",
+            ])
             batch = list(json.loads(raw).get("check_runs") or [])
             runs += batch
             if len(batch) < 100:

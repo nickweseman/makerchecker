@@ -75,11 +75,17 @@ class Updater:
             raise UpdateSkipped(f"the runner's folder is on branch {branch}, not {BRANCH}")
         if self._git("status", "--porcelain", "--untracked-files=no"):
             raise UpdateSkipped("the runner's folder has uncommitted changes")
+        before = self._git("rev-parse", "HEAD")
         self._git("merge", "--ff-only", "--quiet", target)
         if self._git("rev-parse", "HEAD") != target:
             raise UpdateSkipped(f"the runner's folder has commits that are not on origin/{BRANCH}")
         check = _run([sys.executable, "-c", IMPORT_CHECK], self.root)
         if check.returncode:
+            if before != target:
+                try:
+                    self._git("reset", "--hard", "--quiet", before)
+                except UpdateSkipped:
+                    pass
             self._failed = target
             last = (check.stderr.strip().splitlines() or ["no output"])[-1]
             raise UpdateSkipped(f"commit {target[:7]} does not load, so it was not started: {last}")

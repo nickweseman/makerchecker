@@ -124,8 +124,15 @@ def atomic_write_json(path: Path, data: Any) -> None:
 def read_json(path: Path, default: Any = None) -> Any:
     if not path.exists():
         return default
-    with path.open("r", encoding="utf-8") as f:
-        return json.load(f)
+    for attempt in range(10):
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                return json.load(f)
+        except PermissionError:  # Windows: another process may be replacing the file atomically
+            if attempt == 9:
+                raise
+            time.sleep(0.05)
+    return default
 
 
 def is_agy_agent(agent: str) -> bool:

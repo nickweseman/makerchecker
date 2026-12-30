@@ -38,7 +38,10 @@ def parse_reset_time(text: str, checked_at: datetime) -> datetime | None:
         return None
     local = checked_at.astimezone().replace(tzinfo=None)
     try:
-        at = time(int(m["h"]) % 12 + (12 if m["ap"].lower() == "p" else 0), int(m["m"] or 0))
+        hour = int(m["h"])
+        if not 1 <= hour <= 12:
+            return None
+        at = time(hour % 12 + (12 if m["ap"].lower() == "p" else 0), int(m["m"] or 0))
         if not m["mon"]:
             when = datetime.combine(local.date(), at)
             if when < local:
@@ -72,6 +75,8 @@ def compute_urgency(
     if not window:
         return None
     checked_at = datetime.fromisoformat(str(snap["checked_at"]).replace("Z", "+00:00"))
+    if checked_at.tzinfo is None:
+        checked_at = checked_at.replace(tzinfo=timezone.utc)
     deadline = parse_reset_time(window.get("reset_time", ""), checked_at)
     if not deadline or deadline <= now:
         return None

@@ -99,6 +99,8 @@ def snapshot_age_seconds(snap: dict[str, Any] | None, now: datetime | None = Non
         checked = datetime.fromisoformat(str(snap["checked_at"]).replace("Z", "+00:00"))
     except ValueError:
         return None
+    if checked.tzinfo is None:
+        checked = checked.replace(tzinfo=timezone.utc)
     return max(0, int(((now or datetime.now(timezone.utc)) - checked).total_seconds()))
 
 
@@ -145,6 +147,8 @@ def clean_claude_env() -> dict[str, str]:
 def parse_agy_usage_json(raw_text: str, agent: str) -> QuotaCheckResult:
     """Parse `agy usage --json` output and apply agy thresholds (5h >= 20%, weekly >= 15%)."""
     data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        return QuotaCheckResult(agent=agent, ok=False, error="agy usage JSON was not an object")
     if data.get("status") != "SUCCESS":
         return QuotaCheckResult(
             agent=agent,
@@ -190,13 +194,15 @@ def parse_agy_usage_json(raw_text: str, agent: str) -> QuotaCheckResult:
         )
 
     all_ok = all(w.ok for w in windows)
-    reset_time = failing_resets[0] if failing_resets else ""
+    reset_time = max(failing_resets) if failing_resets else ""
     return QuotaCheckResult(agent=agent, ok=all_ok, windows=windows, reset_time=reset_time)
 
 
 def parse_claude_usage_json(raw_text: str) -> QuotaCheckResult:
     """Parse `claude -p "/usage" --output-format json` and apply thresholds (session >= 15%, weekly >= 10%)."""
     data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        return QuotaCheckResult(agent="claude", ok=False, error="Claude usage JSON was not an object")
     if data.get("is_error"):
         err = data.get("api_error") or data.get("result") or "unknown error"
         return QuotaCheckResult(agent="claude", ok=False, error=f"Claude usage error: {err}")
@@ -263,7 +269,8 @@ def parse_claude_usage_json(raw_text: str) -> QuotaCheckResult:
         )
 
     all_ok = all(w.ok for w in windows)
-    reset_time = failing_resets[0] if failing_resets else ""
+    weekly_reset = next((w.reset_time for w in windows if w.name == "weekly" and not w.ok and w.reset_time), "")
+    reset_time = weekly_reset or (failing_resets[0] if failing_resets else "")
     return QuotaCheckResult(agent="claude", ok=all_ok, windows=windows, reset_time=reset_time)
 
 

@@ -145,13 +145,19 @@ def evaluate_checks(gh: Any, repo: str, sha: str) -> GateResult:
         return GateResult("none", "no check runs on this commit")
 
     replaced: set[int] = set()
+    replacing_pending = False
     if any(_actions_run_id(c) and c.get("conclusion") not in _OK_CONCLUSIONS for c in checks):
-        newest: dict[tuple[Any, Any, Any], int] = {}
+        newest: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
+        replaced_keys: set[tuple[Any, Any, Any]] = set()
         for run in sorted(gh.list_runs_for_sha(repo, sha), key=lambda r: -int(r["id"])):
             key = (run.get("workflow_id"), run.get("event"), run.get("head_branch"))
-            if newest.setdefault(key, int(run["id"])) != int(run["id"]):
+            if newest.setdefault(key, run) is not run:
                 replaced.add(int(run["id"]))
+                replaced_keys.add(key)
+        replacing_pending = any(newest[k].get("status") != "completed" for k in replaced_keys)
     checks = [c for c in checks if _actions_run_id(c) not in replaced]
+    if replaced and (not checks or replacing_pending):
+        return GateResult("pending", "waiting for replacement CI run")
 
     def names(some: list[dict[str, Any]]) -> str:
         return ", ".join(sorted({f"{c.get('name')} ({c.get('conclusion') or c.get('status')})" for c in some}))

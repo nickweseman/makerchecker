@@ -281,7 +281,7 @@ class DashboardApp:
                 "quota_urgency": urgencies,
                 "urgency_order": by_urgency,
                 # An account under a minimum cannot be claimed, so it is never "use next"
-                "use_next": next((a for a in by_urgency if urgencies[a] and quotas_merged[a]["ok"]), None),
+                "use_next": next((a for a in by_urgency if urgencies[a] and (quotas_merged[a] or {}).get("ok")), None),
                 "quota_refresh": refresh,
                 "log_tail": (st.get("log_tail") or [])[-50:],
             }
@@ -323,14 +323,20 @@ class DashboardApp:
 
     def list_repos(self, force_refresh: bool = False) -> dict[str, Any]:
         with self._lock:
-            if self._repos_cache is None or force_refresh:
-                self._repos_cache = self.repo_lister()
+            need_fetch = self._repos_cache is None or force_refresh
+        fetched: list[dict[str, Any]] | None = None
+        if need_fetch:
+            # Slow (paginated `gh api`), so run outside the lock other requests wait on
+            fetched = self.repo_lister()
+        with self._lock:
+            if fetched is not None:
+                self._repos_cache = fetched
                 self._repos_cached_at = utc_now_iso()
             cfg = self._load_or_default_config()
             watched_set = {w.repo.lower() for w in cfg.watched_repos}
             repos = [
                 {**r, "watched": r["full_name"].lower() in watched_set}
-                for r in self._repos_cache
+                for r in (self._repos_cache or [])
             ]
             return {"repos": repos, "cached_at": self._repos_cached_at}
 
@@ -408,6 +414,8 @@ class DashboardApp:
             cfg.watched_repos = [w for w in cfg.watched_repos if w.repo.lower() != repo.lower()]
             if len(cfg.watched_repos) == before:
                 raise KeyError(f"Repo '{repo}' is not in the watch list")
+            for key in [k for k in self._repo_setup if k.lower() == repo.lower()]:
+                del self._repo_setup[key]
             self._save_config(cfg)
         return self.get_dashboard_payload()
 
@@ -512,8 +520,23 @@ def make_handler(
                 self.send_header(k, v)
             self.end_headers()
 
+        def _content_length(self) -> int:
+            raw_len = self.headers.get("Content-Length")
+            if not raw_len:
+                return 0
+            try:
+                length = int(raw_len)
+            except ValueError:
+                raise ValueError("Invalid Content-Length header") from None
+            if length < 0:
+                raise ValueError("Negative Content-Length header")
+            return length
+
         def _drain_body(self) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = self._content_length()
+            except ValueError:
+                return
             if 0 < length <= 65536:
                 try:
                     self.rfile.read(length)
@@ -556,7 +579,7 @@ def make_handler(
             return ctx
 
         def _read_raw_json_body(self) -> Any:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = self._content_length()
             if length <= 0:
                 return None
             raw = self.rfile.read(length)
@@ -630,41 +653,58 @@ def make_handler(
                 except Exception as exc:
                     self._send_json({"error": "invalid_client_metadata", "error_description": str(exc)}, status=400)
                     return
-                remote_ip = self.headers.get("CF-Connecting-IP") or (self.client_address[0] if self.client_address else "127.0.0.1")
-                status, resp = oauth.register_client(body, remote_ip=remote_ip)
-                self._send_json(resp, status=status)
+                try:
+                    remote_ip = self.headers.get("CF-Connecting-IP") or (self.client_address[0] if self.client_address else "127.0.0.1")
+                    status, resp = oauth.register_client(body, remote_ip=remote_ip)
+                    self._send_json(resp, status=status)
+                except Exception as exc:
+                    self._send_json({"error": "server_error", "error_description": str(exc)}, status=500)
                 return
 
             if path == "/oauth/authorize":
-                length = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
-                form_values = urllib.parse.parse_qs(raw, keep_blank_values=True)
-                status, html_body, location = oauth.handle_authorize_submit(
-                    form_values,
-                    self.headers.get("Cookie"),
-                )
-                if status == 302 and location:
-                    self._send_empty(302, {"Location": location})
-                else:
-                    self._send_html(html_body, status=status)
+                try:
+                    length = self._content_length()
+                    raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
+                    form_values = urllib.parse.parse_qs(raw, keep_blank_values=True)
+                    status, html_body, location = oauth.handle_authorize_submit(
+                        form_values,
+                        self.headers.get("Cookie"),
+                    )
+                    if status == 302 and location:
+                        self._send_empty(302, {"Location": location})
+                    else:
+                        self._send_html(html_body, status=status)
+                except ValueError as exc:
+                    self._send_html(f"<h1>Bad Request</h1><p>{exc}</p>", status=400)
+                except Exception as exc:
+                    self._send_html(f"<h1>Server Error</h1><p>{exc}</p>", status=500)
                 return
 
             if path == "/oauth/token":
-                length = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
-                ctype = (self.headers.get("Content-Type") or "").lower()
-                if "application/json" in ctype:
-                    try:
-                        parsed_json = json.loads(raw or "{}")
-                        form = {str(k): str(v) for k, v in parsed_json.items()} if isinstance(parsed_json, dict) else {}
-                    except Exception:
-                        self._send_json({"error": "invalid_request", "error_description": "Invalid JSON body"}, status=400)
-                        return
-                else:
-                    qs_map = urllib.parse.parse_qs(raw, keep_blank_values=True)
-                    form = {k: (v[0] if v else "") for k, v in qs_map.items()}
-                status, resp = oauth.handle_token_request(form, auth_header=self.headers.get("Authorization"))
-                self._send_json(resp, status=status)
+                try:
+                    length = self._content_length()
+                    raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if "application/json" in ctype:
+                        try:
+                            parsed_json = json.loads(raw or "{}")
+                            form = (
+                                {str(k): str(v) for k, v in parsed_json.items() if v is not None}
+                                if isinstance(parsed_json, dict)
+                                else {}
+                            )
+                        except Exception:
+                            self._send_json({"error": "invalid_request", "error_description": "Invalid JSON body"}, status=400)
+                            return
+                    else:
+                        qs_map = urllib.parse.parse_qs(raw, keep_blank_values=True)
+                        form = {k: (v[0] if v else "") for k, v in qs_map.items()}
+                    status, resp = oauth.handle_token_request(form, auth_header=self.headers.get("Authorization"))
+                    self._send_json(resp, status=status)
+                except ValueError as exc:
+                    self._send_json({"error": "invalid_request", "error_description": str(exc)}, status=400)
+                except Exception as exc:
+                    self._send_json({"error": "server_error", "error_description": str(exc)}, status=500)
                 return
 
             if path == "/mcp":

@@ -120,6 +120,16 @@ def _prepare_base(repo: str, home: Path | None) -> Path:
     return base
 
 
+def _unique_preserved_path(path: Path) -> Path:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    candidate = path.with_name(f"{path.name}-preserved-{stamp}")
+    n = 1
+    while candidate.exists():
+        n += 1
+        candidate = path.with_name(f"{path.name}-preserved-{stamp}-{n}")
+    return candidate
+
+
 def prepare_maker_worktree(
     repo: str,
     default_branch: str,
@@ -141,9 +151,15 @@ def prepare_maker_worktree(
     if (path / ".git").exists():
         unpushed = _git(["rev-list", "-n", "1", "HEAD", "--not", "--remotes"], cwd=path).strip()
         if get_dirty_files(path) or unpushed:
-            preserved = path.with_name(f"{path.name}-preserved-{time.strftime('%Y%m%d-%H%M%S')}")
+            preserved = _unique_preserved_path(path)
             _git(["checkout", "--detach"], cwd=path)
             _git(["worktree", "move", str(path), str(preserved)], cwd=base)
+    elif path.exists():
+        if path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+        else:
+            preserved = _unique_preserved_path(path)
+            path.rename(preserved)
     if (path / ".git").exists():
         _git(["checkout", "-B", branch, start], cwd=path)
     else:
@@ -162,6 +178,8 @@ def prepare_checker_checkout(
     base = _prepare_base(repo, home)
     path = item_worktree_dir(repo, issue_number, "checker", home)
     if not (path / ".git").exists():
+        if path.exists():
+            _remove_tree(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         _git(["worktree", "add", "--detach", str(path), f"origin/{branch}"], cwd=base)
         return path
@@ -188,7 +206,7 @@ def cleanup_item_worktrees(repo: str, issue_number: int, branch: str, home: Path
         if path.exists():
             _remove_tree(path)
     _git(["worktree", "prune"], cwd=base)
-    if _ref_exists(f"refs/heads/{branch}", base):
+    if branch and _ref_exists(f"refs/heads/{branch}", base):
         _git(["branch", "-D", branch], cwd=base)
     return [p.name for p in paths]
 

@@ -5,7 +5,32 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-30)
 
-- **Runner gaps closed (2026-12-30, 121/121 tests passing): LIVE on the laptop since 2026-12-30 11:54 Central (`c8003ed`).** Account rotation, CI merge gate, self-update, maker Cloudflare login, local secrets store, "live or NEEDS-NICK" contract. See "Merge gate", "Self-update", "Maker Cloudflare login" and "Local secrets store" below.
+- **Bug-fix sweep (2026-12-30, 140/140 tests passing, `node --check dashboard/static/app.js` clean): pushed to `master`.** `MakerChecker-Runner` self-updates on its next idle poll; rerun `MakerChecker-Dashboard` in Task Scheduler to pick up the `dashboard/` Python changes (static UI files are served directly from disk).
+  - **Runner state machine (`runner/loop.py`, `runner/ci.py`, `runner/selfupdate.py`):**
+    - `release_login()` now clears `quota_refresh.restore_to`/`restore_from` after restoring the `agy` login so a later manual switch is not reverted on the next poll.
+    - `_claim_assignment()` and `_rotate()` now park as `gui` (instead of falsely parking as `quota` with a GitHub pause comment) when Antigravity GUI blocks non-first candidates.
+    - `_run_maker()` now escalates to `needs-nick` when the maker omits a valid final `MAKER_STATUS:` line instead of treating `None` as `READY`.
+    - `_run_checker()` comment fallback now only inspects non-Runner comments added during the current round (preventing reuse of prior-round verdicts and runner read-only warning shadowing).
+    - `_dispatch()` only counts a repo as merged for the poll when `_handle_approved_pr()` actually merges, so a pending/conflicting PR no longer blocks another mergeable PR in the same repo.
+    - `_check_watch()` replaces multiple superseded workflows per `workflow_id` instead of `> max(old)` + `[:1]`.
+    - `_rerun_for_capacity()` calls `rerun_failed_jobs` before incrementing `count`/appending `evidence`, so a transient API failure does not burn a rerun attempt.
+    - `_poll_repos()` prunes `preexisting` parked entries when closed or unlabeled on GitHub; `_ci_green()` populates `watch["pr_number"]` for fast-lane verify slots.
+    - `ci.evaluate_checks()` stays `pending` (instead of returning `green` with 0 checks) when a replaced run's newer replacement has not yet created check runs.
+    - `selfupdate.Updater.prepare()` rolls the working tree back to the previous commit with `git reset --hard` if `IMPORT_CHECK` fails, rather than leaving the live repo on a broken commit.
+  - **Runner utilities & I/O (`runner/config.py`, `runner/quota.py`, `runner/urgency.py`, `runner/notify.py`, `runner/github_ops.py`, `runner/git_ops.py`, `runner/secrets_store.py`):**
+    - `read_json()` retries briefly on Windows `PermissionError` during concurrent atomic replaces.
+    - `parse_claude_usage_json()` / `parse_agy_usage_json()` pick the latest/weekly reset time when both windows are below threshold and guard non-object JSON; `snapshot_age_seconds()` / `compute_urgency()` normalize naive timestamps to UTC; `parse_reset_time()` rejects invalid 12-hour values (`0`, `13+`).
+    - `notify.build_body()` splits paragraphs on CRLF (`\r?\n\s*\r?\n`) so Windows-submitted GitHub comments extract only the charter paragraph; `_redact()` skips empty secrets.
+    - `GitHubClient.create_issue()` sends the body over stdin (`--body-file -`) and `list_check_runs()` uses `-f` flags (no `&` in argv for `gh.cmd` shims).
+    - `git_ops` handles non-git/empty leftover worktree directories and avoids same-second preserved-path collisions.
+    - `secrets_store.set_value()` uses a unique temp file with cleanup and Windows `PermissionError` retry; `put_in_cloudflare()` sets a 120s timeout and also redacts `maker-cloudflare`'s token on errors.
+  - **Dashboard, MCP, OAuth & UI (`dashboard/server.py`, `dashboard/mcp.py`, `dashboard/oauth.py`, `dashboard/static/app.js`, `dashboard/static/index.html`):**
+    - `DashboardApp.list_repos()` now fetches GitHub repos outside `self._lock` (fixes the lock stall where `/api/repos` blocked `/api/state` and `/mcp` for up to 45 s); `remove_watched_repo()` clears `_repo_setup` case-insensitively.
+    - MCP `get_status` supports `log_lines` > 50 up to 200 (was silently capped at 50) and handles `null` `log_lines`/`limit`.
+    - OAuth `/oauth/token` returns `400 invalid_grant` on non-ASCII PKCE `code_verifier`, ignores `null` JSON fields so `Basic` auth fallback still works, URL-decodes Basic credentials per RFC 6749 §2.3.1, verifies JWT `alg == "HS256"`, and wraps `/oauth/*` handlers cleanly.
+    - Dashboard UI preserves unsaved Maker/Checker/Mode edits across 15 s auto-refreshes and avoids `"checked  ago"` on slight clock skew.
+  - **Verified:** 140/140 unit & HTTP tests (`python -m unittest discover -s tests -v`, including 19 new tests in `tests/test_bugfixes.py`) and `node --check dashboard/static/app.js`. **Not verified:** live restart of `MakerChecker-Runner` / `MakerChecker-Dashboard` or live browser check in Edge.
+- **Runner gaps closed (2026-12-30): LIVE on the laptop since 2026-12-30 11:54 Central (`c8003ed`).** Account rotation, CI merge gate, self-update, maker Cloudflare login, local secrets store, "live or NEEDS-NICK" contract. See "Merge gate", "Self-update", "Maker Cloudflare login" and "Local secrets store" below.
   - Verified by tests with fakes and real git repos, and by running the gate read-only on real merged PRs: it would have blocked `lift_log_native` PRs 2, 6 and 8 (failed simulator jobs) and allowed the `lift_log` PRs. Self-update verified live on 2026-12-30 11:55 Central: a push to `master` restarted the idle runner by itself (`c8003ed` to `af6d281`).
   - **Not verified:** a live rotation and a live blocked merge. The maker login works: on 2026-12-30 12:22 Central three real maker sessions ran `wrangler whoami` logged in, and with a maker's environment `whoami`, `d1 list`, `pages project list` and the `warranty_tracker` inbox dry run all succeed, and checkers do not get the token.
 - **Escalation emails (2026-12-30): switched ON since 2026-12-30 11:09 Central (`c297ce0`), Cloudflare accepts the sends (first ones 2026-12-30 11:49 Central); arrival not confirmed by Nick yet.** The runner emails Nick once per `needs-nick` escalation. See "Escalation emails" below.
@@ -35,7 +60,7 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
   - The runner notices the Antigravity app, but not an `agy` that Nick starts himself on the command line. An hourly refresh or a claim could switch the login under it. Until fixed, set `quota_refresh_minutes: 0` and avoid queueing items during such a session. Found 2026-12-30 by reading `runner/accounts.py`; not seen happening.
   - Worktrees are cleaned up only when the runner merges the PR. If Nick merges or closes an item by hand, its folders stay under `C:\Users\nickw\makerchecker\worktrees\` until deleted. The old `repos\*__checker` clones are no longer used.
   - The agent account emails are in this public repo (`AGENTS.md`, the spec, `runner/config.py`, `dashboard/server.py`, tests, and git history), against the "no emails" rule. Cleanup not yet requested.
-  - The first dashboard load after the laptop woke took over 30 seconds (cause not found). Later `/api/state` calls took about 1.4 seconds.
+  - The first dashboard load after the laptop woke took over 30 seconds — likely caused by `DashboardApp.list_repos()` holding `self._lock` during a slow paginated `gh api` call, blocking `/api/state` (fixed 2026-12-30; restart `MakerChecker-Dashboard` to pick up). Later `/api/state` calls took about 1.4 seconds.
 
 - **Phase 0 spike: 7/7 PASS.**
   - `agy` CLI `1.6.4` installed at `C:\Users\nickw\AppData\Local\agy\bin\agy.exe` (added to User PATH).
@@ -245,7 +270,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `ci.py`, `selfupdate.py`, `secrets_store.py`, `accounts.py`, `quota.py`, `urgency.py`, `notify.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
 - `dashboard/`: Phase 4 loopback dashboard + MCP + OAuth 2.1 (`server.py`, `mcp.py`, `oauth.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
 - `scripts/`: PowerShell launchers and Task Scheduler installer (`run_dashboard.ps1`, `run_runner.ps1`, `install_tasks.ps1`).
-- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py`, `test_escalation_email.py`, `test_ops.py` — `python -m unittest discover -s tests -v`).
+- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py`, `test_escalation_email.py`, `test_ops.py`, `test_bugfixes.py` — `python -m unittest discover -s tests -v`).
 
 ## Decided: do not raise again
 

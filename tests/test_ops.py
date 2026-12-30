@@ -175,7 +175,8 @@ class TestMergeGate(EngineCase):
         pages = ['{"check_runs": [' + ",".join(["{}"] * 100) + "]}", '{"check_runs": [{}]}']
         with mock.patch.object(gh, "_run", side_effect=pages) as run:
             self.assertEqual(len(gh.list_check_runs("o/r", SHA)), 101)
-            self.assertIn("page=2", run.call_args.args[0][1])
+            self.assertIn("page=2", run.call_args.args[0])
+            self.assertFalse(any("&" in a for a in run.call_args.args[0]))
         with mock.patch.object(gh, "_run") as run:
             gh.squash_merge("o/r", 5, SHA)
             self.assertEqual(run.call_args.args[0][-2:], ["--match-head-commit", SHA])
