@@ -245,6 +245,7 @@ class TestStateMachineGuardrails(unittest.TestCase):
             maker="claude",
             checker="agy:controlman756@gmail.com",
             mode="persistent",
+            agent_pool=["claude", "agy:controlman756@gmail.com"],
             watched_repos=[
                 config.WatchedRepo(
                     repo="nickweseman/lift_log",

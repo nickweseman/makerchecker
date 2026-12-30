@@ -3,9 +3,13 @@
 Maker-Checker Agent System (`makerchecker.nickweseman.com`, repo `nickweseman/makerchecker`).
 Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
-## Status (as of 2026-12-29)
+## Status (as of 2026-12-30)
 
-- **Fast repo add (2026-12-29, 27/27 tests passing):** adding a watched repo in the dashboard responds in about 0.05 s (was about 6 s, longer when labels had to be created).
+- **Runner throughput + quota freshness (2026-12-30, 59/59 tests passing): built, NOT live until Nick merges and restarts both tasks.** See "Runner state machine" and "Quota freshness" below.
+  - Why: on 2026-12-29 makers held the only slot for 45-60 min while polling CI, one timed out at 3600 s waiting for simulators, and other repos queued behind them.
+  - Verified by tests with fakes, by a real-git worktree test, and read-only against real Actions runs from 2026-12-29 (capacity, superseded, real failure, green). Dashboard checked in the built-in Chromium with seeded data.
+  - **Not verified:** a live agent session ending in `CI_PENDING`, a live automatic re-run, and live parallel sessions on real repos. Two trivial `agy` prompts at once on the same account did work (2026-12-30).
+- **Fast repo add (2026-12-29):** adding a watched repo in the dashboard responds in about 0.05 s (was about 6 s, longer when labels had to be created).
   - The repo is saved to `config.json` first. Labels and clone then run in background threads (`DashboardApp.add_watched_repo` in `dashboard/server.py`). Progress and errors show on the repo's row (`labels_status`, `clone_status`, `label_error`, `clone_error` in `/api/state`; in memory only, lost on dashboard restart).
   - MCP `add_watched_repo` still waits for labels, because `create_task_issue` needs them. It no longer waits for the clone, and returns `clone_status`.
   - `ensure_clone` clones into a temp folder (`.cloning-*`) and renames it into place, so the runner never sees a half-finished clone. A leftover `.cloning-*` folder means the process was killed mid-clone.
@@ -15,6 +19,7 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - **Contract-file warning removed (approved by Nick 2026-12-29):** the dashboard and MCP no longer check for `SPEC.md`/`ACCEPTANCE.md`/`DECISIONS.md`/`STATUS.md` (`missing_contracts` is gone). The check ran only on add, was forgotten on restart, and reported every file missing when GitHub was unreachable. `MAKER.md` and `CHECKER.md` still read those files if present. `maker-checker-spec.md` was updated to match on 2026-12-29, at Nick's request (see its "Approved decisions" section).
 - **Known limitation while hosted on the laptop:** the public site and `/mcp` go down whenever the laptop sleeps (Cloudflare shows its own error page). Seen 2026-12-29: asleep 00:15-07:17 Central, no code fault, recovered on wake. Windows sleeps it after 3 idle minutes on battery, never on idle when plugged in. Lasting fix is the `home-pc` deploy ("Where work picks up next" #3).
 - **Known gaps (2026-12-29, nothing done yet):**
+  - Worktrees are cleaned up only when the runner merges the PR. If Nick merges or closes an item by hand, its folders stay under `C:\Users\nickw\makerchecker\worktrees\` until deleted. The old `repos\*__checker` clones are no longer used.
   - The agent account emails are in this public repo (`AGENTS.md`, the spec, `runner/config.py`, `dashboard/server.py`, tests, and git history), against the "no emails" rule. Cleanup not yet requested.
   - The first dashboard load after the laptop woke took over 30 seconds (cause not found). Later `/api/state` calls took about 1.4 seconds.
 
@@ -76,6 +81,42 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
   - Added `CREATE_NO_WINDOW` (`NO_WINDOW`) to all `subprocess.run`/`Popen` calls across `runner/` and `dashboard/` so background polls never flash cmd windows.
   - Installed standalone GitHub CLI (`gh 2.108.0`) via `winget --scope user`, authenticated as `nickweseman` (`gh auth login`), and updated `find_gh_exe()` in `runner/github_ops.py` with Windows/WinGet fallback paths. Verified live: `MakerChecker-Runner` polls cleanly (`status: idle`, 0 errors) and `MakerChecker-Dashboard` `/api/repos?refresh=1` synced 42 repos.
 
+## Runner state machine (since 2026-12-30)
+
+GitHub labels are unchanged and still drive everything. `runner/loop.py` polls on one thread; each agent session runs on its own slot thread.
+
+1. **Poll** (every 3 min, or 15 s after a session ends): recover, refresh quotas if due, watch CI, merge, fill free slots.
+2. **Order:** fast-lane first, then the repo served longest ago, then oldest label. `max_slots` (default 3) sessions at once, never two in one repo. A merge also waits for that repo's session to end, and one PR per repo merges per poll.
+3. **Maker ends with:**
+   - `READY`: straight to `needs-checker` (or fast-lane tests, then `approved`).
+   - `CI_PENDING`: the item moves from its slot to `ci_pending` in `state.json` in one write; label stays `needs-maker`. The runner watches the runs for the branch's current commit.
+   - `NEEDS-NICK`, error or timeout: `needs-nick`. The slot is freed and the worktree kept.
+4. **CI watch outcomes** (`runner/ci.py`):
+   - All runs green: comment, then `needs-checker` (fast lane: local tests in a slot, then `approved`).
+   - A step failed, or a job hit its time limit: back to the maker with job, step and log excerpt, on the same branch. After `max_ci_fix_rounds` (default 5) failures in a row: `needs-nick`. The cap is an addition, to stop an endless loop.
+   - No steps ran and "not acquired by Runner": `gh run rerun --failed`, 3 times per run, then `needs-nick` with the evidence.
+   - "Higher priority waiting request" with no steps is **not** capacity: a newer run replaced it, so the newer one is followed.
+   - Anything else (cancelled by a person, runner lost): `needs-nick` with the evidence.
+   - Label pulled or item closed: the watch is dropped.
+5. **Accounts:** the first claim of an item starts from the dashboard's pair and skips accounts under threshold, using `agent_pool` in `config.json` (default: all four accounts). The pair is then locked for all rounds of that item; a locked account that runs low waits, it is never swapped. An unreadable quota also waits, it does not rotate.
+6. **agy login is machine-wide** (`AgyLease` in `runner/accounts.py`): sessions on the same agy account may overlap; a different agy account waits until they end. So `agy` maker + `claude` checker gives the most parallelism.
+7. **Worktrees:** `C:\Users\nickw\makerchecker\worktrees\<owner>__<repo>\issue-<n>-maker` and `-checker`, made from the shared clone in `repos\`. They are per item, so a later round finds its files again. Removed on merge. Unsaved work found at the start of a round is moved to `issue-<n>-maker-preserved-<time>`, never deleted before the merge (this replaces the old "dirty clone -> `needs-nick`" stop).
+8. **Restart:** `slots`, `ci_pending`, `repo_served` and quotas are all in `state.json`. CI watches just continue. An agent still running from the old process keeps its slot and repo until it ends; then its round is relaunched once, and a second interruption goes to `needs-nick`.
+
+`config.json` keys added (all optional): `max_slots`, `agent_pool`, `max_ci_fix_rounds`, `quota_refresh_minutes` (0 = off, else 15 or more), `quota_refresh_requested_at` (written by the dashboard button). Config is re-read every poll.
+
+`in_flight` in `state.json` and the API is now just the first slot, kept for older readers. Use `slots`.
+
+## Quota freshness (since 2026-12-30)
+
+- **Spike (2026-12-30):** a quota check costs 0 tokens (`agy usage --json` 6 of 6, Claude `/usage` 2 of 2) and repeat checks did not move the percentages. Active agy about 3-5 s, inactive 8-12 s, Claude about 6 s.
+- `agy usage` can only read the active login, so inactive accounts need switch, check, switch back. `agy-switch refresh <email>` avoids the switch but calls Google with stored tokens from third-party software, so it is not used.
+- **Only the runner refreshes all accounts**, because only it knows whether a session is using the login. The dashboard button writes a request; an idle runner picks it up within about 5 s, a polling one after its poll.
+- Never switches while an agy session runs or Antigravity is open. Those accounts are listed as pending and retried each poll. `quota_refresh.restore_to` is saved before each switch so a crash is undone on the next poll, unless someone has switched the login since.
+- Hourly by default (free, and claims re-check anything older than 15 minutes anyway).
+- `last_seen_quotas` keeps the last good figures and their `checked_at`; failures go in `last_error` beside them. The API's `quota_status` gives age, stale (over 15 min), never-checked and error per account.
+- MCP `refresh_quotas` is unchanged: Claude and the active agy account only.
+
 ## Phase 0 Spike Results (2026-12-27)
 
 | # | Check | Status | Verified Findings |
@@ -95,20 +136,25 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 - `.github/PULL_REQUEST_TEMPLATE.md`: PR template with `Closes #<n>`, acceptance-criteria evidence bundle table, verification run, and maker checklist.
 - `MAKER.md`: Model-neutral Maker instructions (branch `mc/issue-<n>`, rebase, evidence bundle, escalation rules, final `MAKER_STATUS: READY|NEEDS-NICK` line).
 - `CHECKER.md`: Model-neutral Checker instructions (read-only verification, independent test run, `gh pr comment` review, exact final `VERDICT: APPROVED|DEFECTS|NEEDS-NICK` line).
-- `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `accounts.py`, `quota.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
+- `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `ci.py`, `accounts.py`, `quota.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
 - `dashboard/`: Phase 4 loopback dashboard + MCP + OAuth 2.1 (`server.py`, `mcp.py`, `oauth.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
 - `scripts/`: PowerShell launchers and Task Scheduler installer (`run_dashboard.ps1`, `run_runner.ps1`, `install_tasks.ps1`).
-- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py` — `python -m unittest discover -s tests -v`).
+- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py` — `python -m unittest discover -s tests -v`).
 
 ## Decided: do not raise again
 
 - Missing contract-file warning on watched repos: removed 2026-12-29. The loop runs from issue acceptance criteria, and the warning was unreliable noise.
+- Narrowing the default `agent_pool`: Nick chose on 2026-12-30 to keep all four accounts, knowing the pooling caution in the spec. `agent_pool` in `config.json` can still narrow it.
 
 ## Where work picks up next
 
+0. **Put the 2026-12-30 runner and quota work live** (Nick, after merging, with the queue empty and no session running):
+   - In `C:\dev\maker_checker`: `git pull`, then right away rerun `MakerChecker-Runner` and `MakerChecker-Dashboard` in Task Scheduler. `MAKER.md` is read from disk at each launch, so the old runner must not keep running with the new file.
+   - Then watch the first `CI_PENDING` item, the first two parallel sessions, and one Refresh All with Antigravity closed.
+   - `lift_log_native`'s iOS workflow was failing on `master` on 2026-12-29. Until it passes, items there that wait on it will be sent back to the maker and end in `needs-nick`.
 1. **Both services are already running windowless on this laptop** via Windows Scheduled Tasks (`MakerChecker-Dashboard` at `http://127.0.0.1:8895` and `MakerChecker-Runner` polling every 3 minutes). Rerunning either in Task Scheduler kills the old PID and starts a fresh instance.
 2. **Remaining Phase 6 guardrail drills & Phase 5 confirmation**:
-   - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks).
+   - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks). Since 2026-12-30 a new item only parks when every account in `agent_pool` is low.
    - Verify **mid-round runner restart** recovery (kill runner/agent mid-round -> restart -> relaunches that round once; 2nd interruption escalates to `needs-nick`).
    - Confirm **Phase 5** (Muse sends summary notifications for merged PRs / `needs-nick`).
 3. **Deploy to `home-pc` & flip `makerchecker.nickweseman.com` back from `laptop` when home** (the code is ready: MCP + OAuth pushed to `master` in `e7f719e` on 2026-12-29, 23/23 tests passing):

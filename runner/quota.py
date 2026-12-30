@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,8 @@ AGY_MIN_5H_PCT = 20.0
 AGY_MIN_WEEKLY_PCT = 15.0
 CLAUDE_MIN_SESSION_PCT = 15.0
 CLAUDE_MIN_WEEKLY_PCT = 10.0
+
+CLAIM_MAX_AGE_SECONDS = 15 * 60  # an account is never claimed on quota older than this
 
 _CLAUDE_USAGE_LINE_RE = re.compile(
     r"^\W*(?P<label>[^:]+):\s*(?P<used>\d+(?:\.\d+)?)% used\b(?P<rest>.*)$"
@@ -73,6 +76,30 @@ class QuotaCheckResult:
             "error": self.error,
             "deferred_gui": self.deferred_gui,
         }
+
+
+def merge_snapshot(prev: dict[str, Any] | None, new: dict[str, Any]) -> dict[str, Any]:
+    """Fold a check result into the stored snapshot. A failed check keeps the last good figures and
+    their checked_at, and records the error beside them."""
+    if not new.get("error"):
+        return {**new, "last_error": "", "last_error_at": None}
+    base = dict(prev or {})
+    if not base.get("windows") or base.get("error"):  # no good figures yet
+        base = {"agent": new.get("agent"), "ok": False, "checked_at": None, "windows": [], "reset_time": ""}
+    base.update({"error": "", "deferred_gui": False})
+    base.update({"last_error": new["error"], "last_error_at": new.get("checked_at") or utc_now_iso()})
+    return base
+
+
+def snapshot_age_seconds(snap: dict[str, Any] | None) -> int | None:
+    """Seconds since the last good figures; None if there are none."""
+    if not snap or snap.get("error") or not snap.get("checked_at"):
+        return None
+    try:
+        checked = datetime.fromisoformat(str(snap["checked_at"]).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return max(0, int((datetime.now(timezone.utc) - checked).total_seconds()))
 
 
 def find_agy_exe() -> Path | None:
@@ -323,6 +350,12 @@ def check_agy_quota(agent: str, allow_switch: bool = True, timeout: int = 30) ->
                 agent=agent,
                 ok=False,
                 error=f"agy usage failed ({proc.returncode}): {proc.stderr.strip()}",
+            )
+        now_active = get_active_agy_account()
+        if not now_active or now_active.lower() != target_email.lower():
+            # The figures could belong to either account, so they are not usable
+            return QuotaCheckResult(
+                agent=agent, ok=False, error=f"agy login changed to {now_active} during the check; result discarded"
             )
         return parse_agy_usage_json(proc.stdout, agent=agent)
     except Exception as exc:

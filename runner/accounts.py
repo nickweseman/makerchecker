@@ -7,9 +7,10 @@ import ctypes.wintypes as wintypes
 import json
 import os
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import NO_WINDOW
 
@@ -236,3 +237,71 @@ def restore_agy_account_if_safe(previous_email: str | None) -> bool:
         return False
     switch_agy_headless(previous_email)
     return True
+
+
+class AgyLease:
+    """Guards the one machine-wide agy login.
+
+    agy has no --account flag, so sessions may overlap only when they use the SAME account.
+    A different account waits until every current session ends; the login is never switched
+    under a running session.
+    """
+
+    def __init__(
+        self,
+        active_getter: Callable[[], str | None],
+        gui_detector: Callable[[], GuiStatus],
+        switcher: Callable[[str], str | None],
+        restorer: Callable[[str | None], bool],
+    ):
+        self.lock = threading.RLock()
+        self._active_getter = active_getter
+        self._gui_detector = gui_detector
+        self._switcher = switcher
+        self._restorer = restorer
+        self.email: str | None = None
+        self.count = 0
+        self._restore_to: str | None = None
+
+    def is_free_for(self, email: str) -> bool:
+        with self.lock:
+            return self.count == 0 or (self.email or "").lower() == email.lower()
+
+    def adopt(self, email: str) -> None:
+        """Count a session left running by a previous runner process."""
+        with self.lock:
+            self.email = email
+            self.count += 1
+
+    def acquire(self, email: str) -> tuple[str, str]:
+        """Returns ("ok", previous account if switched), ("busy", reason) or ("gui", reason)."""
+        with self.lock:
+            if not self.is_free_for(email):
+                return "busy", f"agy login is in use by {self.email}"
+            active = self._active_getter()
+            switched_from = ""
+            if not active or active.lower() != email.lower():
+                if self.count:
+                    return "busy", f"agy login changed to {active} while a session was running"
+                gui = self._gui_detector()
+                if gui.running:
+                    return "gui", (
+                        f"Antigravity GUI is running ({gui.process_count} process(es)); deferring switch to {email}."
+                    )
+                switched_from = self._switcher(email) or ""
+                self._restore_to = switched_from or None
+            self.email = email
+            self.count += 1
+            return "ok", switched_from
+
+    def release(self) -> tuple[str, bool] | None:
+        """End one session. Returns (account, restored) when the last one put a previous login back."""
+        with self.lock:
+            self.count = max(0, self.count - 1)
+            if self.count:
+                return None
+            self.email = None
+            previous, self._restore_to = self._restore_to, None
+            if not previous:
+                return None
+            return previous, self._restorer(previous)

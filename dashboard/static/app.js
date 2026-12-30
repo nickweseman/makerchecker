@@ -2,6 +2,7 @@
   let currentState = null;
   let allRepos = [];
   let setupPollTimer = null;
+  let quotaPollTimer = null;
   const isSettingUp = (w) => w.labels_status === "running" || w.clone_status === "cloning";
   let activeLogFilter = "all";
   let bannerTimer = null;
@@ -123,6 +124,139 @@
     return { group: "flow", cls: "ev-quota" };
   }
 
+  function formatAge(seconds) {
+    if (seconds < 60) return "just now";
+    const min = Math.floor(seconds / 60);
+    if (min < 60) return `${min}m ago`;
+    const hr = Math.floor(min / 60);
+    return hr < 48 ? `${hr}h ago` : `${Math.floor(hr / 24)}d ago`;
+  }
+
+  function renderSlot(f) {
+    const locked = f.locked_assignment || {};
+    const num = f.pr_number || f.issue_number;
+    const url = ghIssueUrl(f.repo, num, Boolean(f.pr_number));
+    const role = String(f.role || "").toLowerCase();
+    const makerStepCls = role === "maker" ? "active" : "done";
+    const checkerStepCls = role === "checker" ? "active" : role === "verify" ? "done" : "";
+    const mergeStepCls = role === "verify" ? "active" : "";
+    const roleText = role === "verify" ? "fast-lane tests" : f.role;
+    const elapsed = formatElapsed(f.started_at);
+    return `
+      <div class="inflight-card">
+        <div class="inflight-top">
+          <div>
+            <div class="inflight-title">
+              <a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(f.repo)}#${escapeHtml(num)}</a>
+            </div>
+            <div class="small muted">Slot ${escapeHtml(f.slot || 1)} · started ${escapeHtml(formatCentralTime(f.started_at || "", true))}${elapsed ? ` (${elapsed} elapsed)` : ""}</div>
+          </div>
+          <span class="pill pill-running"><span class="dot"></span>${escapeHtml(roleText)} · round ${escapeHtml(f.round)}</span>
+        </div>
+
+        <div class="stepper" aria-label="Pipeline stage">
+          <div class="step ${makerStepCls}"><span class="step-dot"></span>1. Maker</div>
+          <div class="step ${checkerStepCls}"><span class="step-dot"></span>2. Checker</div>
+          <div class="step ${mergeStepCls}"><span class="step-dot"></span>3. Merge</div>
+        </div>
+
+        <div class="inflight-meta">
+          <span>Branch: <code>${escapeHtml(f.branch || "—")}</code></span>
+          <span>PID: <code>${escapeHtml(f.pid || "—")}</code></span>
+        </div>
+
+        <div class="locked-pair">
+          <span class="pill pill-accent pill-xs">Maker: ${escapeHtml(agentLabel(locked.maker))}</span>
+          <span class="pill pill-purple pill-xs">Checker: ${escapeHtml(agentLabel(locked.checker))}</span>
+        </div>
+      </div>`;
+  }
+
+  function renderCiWait([key, w]) {
+    const runs = (w.runs || [])
+      .map((r) => {
+        const tries = ((w.reruns || {})[r.id] || {}).count || 0;
+        const cls = r.outcome === "green" ? "pill-ok" : r.outcome === "pending" ? "pill-muted" : "pill-warn";
+        const text = `${r.name}: ${r.outcome === "capacity" ? "no machine available" : r.outcome}${tries ? ` (re-run ${tries}/3)` : ""}`;
+        return `<a class="pill ${cls} pill-xs" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(text)}</a>`;
+      })
+      .join(" ");
+    const url = ghIssueUrl(w.repo, w.number, w.kind === "pr");
+    return `
+      <div class="parked-item">
+        <div>
+          <a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(key)}</a>
+          <span class="small muted">waiting ${escapeHtml(formatElapsed(w.since))}${w.last_checked_at ? ` · checked ${escapeHtml(formatElapsed(w.last_checked_at))} ago` : ""}</span>
+          <div class="row-gap mt-8">${w.status === "green" ? `<span class="pill pill-ok pill-xs">CI green, fast-lane tests next</span>` : runs || `<span class="small muted">Looking for its CI runs…</span>`}</div>
+        </div>
+      </div>`;
+  }
+
+  // The age is always shown; anything past the 15-minute claim limit is drawn as old, not live.
+  function renderQuota(q, info) {
+    const error = info.error
+      ? `<div class="quota-low small">Last refresh failed${info.error_at ? ` (${escapeHtml(formatCentralTime(info.error_at, true))})` : ""}: ${escapeHtml(info.error)}</div>`
+      : "";
+    if (info.never_checked || !q) {
+      return `<div class="quota-never">Never checked</div>${error}`;
+    }
+    const windowsHtml = (q.windows || [])
+      .map((w) => {
+        const pct = Math.max(0, Math.min(100, Number(w.remaining_pct) || 0));
+        const thresh = Math.max(0, Math.min(100, Number(w.threshold_pct) || 0));
+        const isLow = !w.ok;
+        const isMid = w.ok && pct < thresh + 15;
+        const textCls = isLow ? "quota-low" : isMid ? "quota-mid" : "quota-ok";
+        const fillCls = isLow ? "fill-low" : isMid ? "fill-mid" : "fill-ok";
+        const resetPassed = /^\d{4}-/.test(w.reset_time || "") && new Date(w.reset_time) < new Date();
+        const resetStr = !w.reset_time
+          ? "Reset time not reported"
+          : `${resetPassed ? "Reset passed" : "Resets"} ${formatCentralTime(w.reset_time, true)}`;
+        return `
+          <div class="quota-window-block">
+            <div class="quota-window-head">
+              <span class="quota-window-label">${escapeHtml(w.name)}</span>
+              <span class="quota-pct ${textCls}">${pct.toFixed(pct % 1 === 0 ? 0 : 1)}%</span>
+            </div>
+            <div class="progress-track" title="Minimum threshold: ${thresh}%">
+              <div class="progress-fill ${fillCls}" style="width:${pct}%"></div>
+              <div class="progress-threshold" style="left:${thresh}%"></div>
+            </div>
+            <div class="quota-foot">
+              <span>${escapeHtml(resetStr)}</span>
+              <span>min ${thresh}%</span>
+            </div>
+          </div>`;
+      })
+      .join("");
+    return `
+      <div class="quota-windows ${info.stale ? "quota-stale" : ""}">${windowsHtml}</div>
+      <div class="quota-age ${info.stale ? "is-stale" : ""}" title="${escapeHtml(formatCentralTime(q.checked_at))}">Checked ${escapeHtml(formatAge(info.age_seconds))}${info.stale ? " · may have changed" : ""}</div>
+      ${error}`;
+  }
+
+  function renderQuotaRefresh(refresh) {
+    const busy = refresh.waiting_for_runner || Boolean(refresh.started_at && !refresh.completed_at && !(refresh.pending || []).length);
+    const btn = $("refreshQuotasBtn");
+    btn.disabled = busy;
+    btn.querySelector(".icon").classList.toggle("spin", busy);
+    const every = refresh.interval_minutes ? `Refreshes every ${refresh.interval_minutes} min` : "Scheduled refresh is off";
+    const pending = (refresh.pending || []).map(agentLabel).join(", ");
+    $("quotaRefreshNote").textContent = refresh.waiting_for_runner
+      ? "Refresh requested; waiting for the runner to start it"
+      : busy
+      ? "Refreshing all accounts…"
+      : pending
+      ? `Still to refresh: ${pending} (waits for running agy sessions to end and Antigravity to close)`
+      : every;
+    if (busy && !quotaPollTimer) {
+      quotaPollTimer = setTimeout(() => {
+        quotaPollTimer = null;
+        loadState().catch(() => {});
+      }, 3000);
+    }
+  }
+
   function updateSameModelWarning() {
     const m = $("makerSelect").value;
     const c = $("checkerSelect").value;
@@ -199,21 +333,20 @@
     const watched = st.config.watched_repos || [];
     const qItems = st.queue || [];
     const parkedEntries = Object.entries(st.parked || {});
+    const slots = Object.entries(st.slots || {}).sort((x, y) => x[0] - y[0]).map(([, f]) => f);
+    const ciEntries = Object.entries(st.ci_pending || {});
+    const maxSlots = st.config.max_slots;
 
     $("kpiRunnerValue").textContent = runnerStatus.charAt(0).toUpperCase() + runnerStatus.slice(1).replace(/_/g, " ");
     $("kpiRunnerMeta").textContent = runner.last_poll_at
       ? `Last poll: ${formatCentralTime(runner.last_poll_at, true)}`
       : "No poll recorded yet";
 
-    if (st.in_flight) {
-      const f = st.in_flight;
-      const num = f.pr_number || f.issue_number;
-      $("kpiActiveValue").textContent = `${f.repo.split("/").pop()}#${num}`;
-      $("kpiActiveMeta").textContent = `${f.role} · round ${f.round}${f.started_at ? ` · ${formatElapsed(f.started_at)}` : ""}`;
-    } else {
-      $("kpiActiveValue").textContent = "Idle";
-      $("kpiActiveMeta").textContent = "No PR currently in flight";
-    }
+    $("kpiActiveValue").textContent = slots.length ? `${slots.length} of ${maxSlots} slots` : "Idle";
+    $("kpiActiveMeta").textContent =
+      (slots.length
+        ? slots.map((f) => `${f.repo.split("/").pop()}#${f.pr_number || f.issue_number} ${f.role}`).join(", ")
+        : "No session running") + (ciEntries.length ? ` · ${ciEntries.length} waiting on CI` : "");
 
     $("kpiQueueValue").textContent = `${qItems.length} queued`;
     $("kpiQueueMeta").textContent = parkedEntries.length
@@ -251,56 +384,15 @@
         const meta = st.accounts[id] || {};
         const q = st.quotas ? st.quotas[id] : null;
         const isActive = id === "claude" || id === activeAgyId;
-        let body = `<div class="muted small">${
-          isActive
-            ? "Not checked yet — click Refresh Active Quotas."
-            : "Inactive account — no cached snapshot yet."
-        }</div>`;
-        if (q) {
-          if (q.error) {
-            body = `<div class="quota-low small">${escapeHtml(q.error)}</div>`;
-          } else if (q.windows && q.windows.length) {
-            const windowsHtml = q.windows
-              .map((w) => {
-                const pct = Math.max(0, Math.min(100, Number(w.remaining_pct) || 0));
-                const thresh = Math.max(0, Math.min(100, Number(w.threshold_pct) || 0));
-                const isLow = !w.ok;
-                const isMid = w.ok && pct < thresh + 15;
-                const textCls = isLow ? "quota-low" : isMid ? "quota-mid" : "quota-ok";
-                const fillCls = isLow ? "fill-low" : isMid ? "fill-mid" : "fill-ok";
-                const resetStr = w.reset_time ? `Resets ${formatCentralTime(w.reset_time, true)}` : `Min ${thresh}%`;
-                return `
-                  <div class="quota-window-block">
-                    <div class="quota-window-head">
-                      <span class="quota-window-label">${escapeHtml(w.name)}</span>
-                      <span class="quota-pct ${textCls}">${pct.toFixed(pct % 1 === 0 ? 0 : 1)}%</span>
-                    </div>
-                    <div class="progress-track" title="Minimum threshold: ${thresh}%">
-                      <div class="progress-fill ${fillCls}" style="width:${pct}%"></div>
-                      <div class="progress-threshold" style="left:${thresh}%"></div>
-                    </div>
-                    <div class="quota-foot">
-                      <span>${escapeHtml(resetStr)}</span>
-                      <span>min ${thresh}%</span>
-                    </div>
-                  </div>`;
-              })
-              .join("");
-            body = `
-              <div class="quota-windows">${windowsHtml}</div>
-              <div class="quota-foot" style="padding-top:4px;border-top:1px solid var(--border);">
-                <span>Checked ${escapeHtml(formatCentralTime(q.checked_at || "", true))}</span>
-              </div>`;
-          }
-        }
+        const body = renderQuota(q, (st.quota_status || {})[id] || { never_checked: !q });
         return `
           <div class="quota-card ${isActive ? "active-card" : ""}">
             <div class="quota-title">
               <span class="quota-name" title="${escapeHtml(meta.label || id)}">${escapeHtml(meta.label || id)}</span>
               ${
                 isActive
-                  ? `<span class="pill pill-ok pill-xs"><span class="dot"></span>Active</span>`
-                  : `<span class="pill pill-muted pill-xs">Cached</span>`
+                  ? `<span class="pill pill-ok pill-xs"><span class="dot"></span>${id === "claude" ? "Signed in" : "Active login"}</span>`
+                  : `<span class="pill pill-muted pill-xs">Inactive login</span>`
               }
             </div>
             <div class="clock-note ${meta.severity === "warn" ? "warn" : ""}">${escapeHtml(meta.clock_note || "")}</div>
@@ -308,53 +400,21 @@
           </div>`;
       })
       .join("");
+    renderQuotaRefresh(st.quota_refresh || {});
 
-    // In-flight PR
-    if (st.in_flight) {
-      const f = st.in_flight;
-      const locked = f.locked_assignment || {};
-      const num = f.pr_number || f.issue_number;
-      const isPr = Boolean(f.pr_number);
-      const url = ghIssueUrl(f.repo, num, isPr);
-      const role = String(f.role || "").toLowerCase();
-      const makerStepCls = role === "maker" ? "active" : "done";
-      const checkerStepCls = role === "checker" ? "active" : role === "merge" ? "done" : "";
-      const mergeStepCls = role === "merge" ? "active" : "";
-      const elapsed = formatElapsed(f.started_at);
-
-      $("inFlightBox").className = "";
-      $("inFlightBox").innerHTML = `
-        <div class="inflight-card">
-          <div class="inflight-top">
-            <div>
-              <div class="inflight-title">
-                <a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(f.repo)}#${escapeHtml(num)}</a>
-              </div>
-              <div class="small muted">Started ${escapeHtml(formatCentralTime(f.started_at || "", true))}${elapsed ? ` (${elapsed} elapsed)` : ""}</div>
-            </div>
-            <span class="pill pill-running"><span class="dot"></span>${escapeHtml(f.role)} · round ${escapeHtml(f.round)}</span>
-          </div>
-
-          <div class="stepper" aria-label="Pipeline stage">
-            <div class="step ${makerStepCls}"><span class="step-dot"></span>1. Maker</div>
-            <div class="step ${checkerStepCls}"><span class="step-dot"></span>2. Checker</div>
-            <div class="step ${mergeStepCls}"><span class="step-dot"></span>3. Merge</div>
-          </div>
-
-          <div class="inflight-meta">
-            <span>Branch: <code>${escapeHtml(f.branch || "—")}</code></span>
-            <span>PID: <code>${escapeHtml(f.pid || "—")}</code></span>
-          </div>
-
-          <div class="locked-pair">
-            <span class="pill pill-accent pill-xs">Maker: ${escapeHtml(agentLabel(locked.maker))}</span>
-            <span class="pill pill-purple pill-xs">Checker: ${escapeHtml(agentLabel(locked.checker))}</span>
-          </div>
-        </div>`;
-    } else {
+    // Running slots
+    $("slotCount").textContent = `${slots.length} of ${maxSlots} slots in use`;
+    if (slots.length === 0) {
       $("inFlightBox").className = "empty-state";
-      $("inFlightBox").textContent = "No PR currently in flight — runner is standing by.";
+      $("inFlightBox").textContent = "No session running — runner is standing by.";
+    } else {
+      $("inFlightBox").className = "slot-list";
+      $("inFlightBox").innerHTML = slots.map(renderSlot).join("");
     }
+
+    // Waiting on CI
+    $("ciBox").innerHTML = ciEntries.length ? ciEntries.map(renderCiWait).join("") : "No items are waiting on CI.";
+    $("ciBox").className = ciEntries.length ? "watched-list" : "empty-state";
 
     // Parked items
     if (parkedEntries.length === 0) {
@@ -457,6 +517,7 @@
                     <span>${escapeHtml(q.title)}</span>
                   </div>
                   <div class="small muted">${escapeHtml(q.kind)} · labeled ${escapeHtml(formatCentralTime(q.labeled_at || "", true))}</div>
+                  ${q.waiting_reason ? `<div class="small muted">${escapeHtml(q.waiting_reason)}</div>` : ""}
                 </div>
               </div>
               <div class="row-gap">
@@ -559,19 +620,12 @@
 
   $("refreshQuotasBtn").addEventListener("click", async () => {
     clearBanner();
-    const btn = $("refreshQuotasBtn");
-    const icon = btn.querySelector(".icon");
-    btn.disabled = true;
-    if (icon) icon.classList.add("spin");
+    $("refreshQuotasBtn").disabled = true;
     try {
-      const st = await apiFetch("/api/quotas/refresh", { method: "POST", body: "{}" });
-      renderState(st);
-      showBanner("Refreshed Claude and active agy account quotas.", "ok");
+      renderState(await apiFetch("/api/quotas/refresh-all", { method: "POST", body: "{}" }));
     } catch (err) {
+      $("refreshQuotasBtn").disabled = false;
       showBanner(err.message, "err");
-    } finally {
-      btn.disabled = false;
-      if (icon) icon.classList.remove("spin");
     }
   });
 
@@ -679,7 +733,7 @@
     }
   });
 
-  // Initial load + 15s state refresh (reads state.json only; no background quota refresh)
+  // Initial load + 15s state refresh (reads state.json only; the runner does all quota checks)
   loadState().catch((e) => showBanner(e.message, "err"));
   loadRepos(false).catch(() => {});
   setInterval(() => loadState().catch(() => {}), 15000);

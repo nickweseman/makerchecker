@@ -81,6 +81,10 @@ def get_log_path(home: Path | None = None) -> Path:
     return (home or get_home_dir()) / "logs" / "runner.jsonl"
 
 
+def get_worktrees_dir(home: Path | None = None) -> Path:
+    return (home or get_home_dir()) / "worktrees"
+
+
 def get_repos_dir(home: Path | None = None) -> Path:
     return (home or get_home_dir()) / "repos"
 
@@ -95,7 +99,14 @@ def atomic_write_json(path: Path, data: Any) -> None:
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, path)
+        for attempt in range(10):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:  # Windows: another process (dashboard/runner) has the file open to read
+                if attempt == 9:
+                    raise
+                time.sleep(0.05)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -160,6 +171,12 @@ class RunnerConfig:
     maker_timeout_seconds: int = 3600
     checker_timeout_seconds: int = 1800
     reassign_requests: dict[str, dict[str, str]] = field(default_factory=dict)
+    max_slots: int = 3
+    # Accounts a new item may be assigned to when the dashboard's choice is under its quota threshold
+    agent_pool: list[str] = field(default_factory=lambda: list(VALID_AGENTS))
+    max_ci_fix_rounds: int = 5
+    quota_refresh_minutes: int = 60  # scheduled refresh of every account; 0 turns it off
+    quota_refresh_requested_at: str = ""  # set by the dashboard's Refresh All button
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -182,6 +199,15 @@ class RunnerConfig:
             errors.append("maker_timeout_seconds must be >= 30")
         if self.checker_timeout_seconds < 30:
             errors.append("checker_timeout_seconds must be >= 30")
+        if not 1 <= self.max_slots <= 10:
+            errors.append("max_slots must be between 1 and 10")
+        for agent in self.agent_pool:
+            if agent not in VALID_AGENTS:
+                errors.append(f"Invalid agent_pool entry '{agent}'. Must be one of: {', '.join(VALID_AGENTS)}")
+        if self.max_ci_fix_rounds < 1:
+            errors.append("max_ci_fix_rounds must be >= 1")
+        if self.quota_refresh_minutes != 0 and self.quota_refresh_minutes < 15:
+            errors.append("quota_refresh_minutes must be 0 (off) or >= 15")
         return errors
 
     def to_dict(self) -> dict[str, Any]:
@@ -194,6 +220,11 @@ class RunnerConfig:
             "maker_timeout_seconds": self.maker_timeout_seconds,
             "checker_timeout_seconds": self.checker_timeout_seconds,
             "reassign_requests": self.reassign_requests,
+            "max_slots": self.max_slots,
+            "agent_pool": list(self.agent_pool),
+            "max_ci_fix_rounds": self.max_ci_fix_rounds,
+            "quota_refresh_minutes": self.quota_refresh_minutes,
+            "quota_refresh_requested_at": self.quota_refresh_requested_at,
         }
 
     @classmethod
@@ -208,6 +239,11 @@ class RunnerConfig:
             maker_timeout_seconds=int(data.get("maker_timeout_seconds", 3600)),
             checker_timeout_seconds=int(data.get("checker_timeout_seconds", 1800)),
             reassign_requests=dict(data.get("reassign_requests", {})),
+            max_slots=int(data.get("max_slots", 3)),
+            agent_pool=[str(a) for a in data.get("agent_pool", VALID_AGENTS)],
+            max_ci_fix_rounds=int(data.get("max_ci_fix_rounds", 5)),
+            quota_refresh_minutes=int(data.get("quota_refresh_minutes", 60)),
+            quota_refresh_requested_at=str(data.get("quota_refresh_requested_at") or ""),
         )
 
 

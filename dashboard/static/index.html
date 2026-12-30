@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=2" />
+  <link rel="stylesheet" href="/static/style.css?v=3" />
 </head>
 <body>
   <div class="bg-glow" aria-hidden="true"></div>
@@ -61,7 +61,7 @@
       <div class="kpi-card">
         <div class="kpi-label">Active Pipeline</div>
         <div id="kpiActiveValue" class="kpi-value">Idle</div>
-        <div id="kpiActiveMeta" class="kpi-meta">No PR currently in flight</div>
+        <div id="kpiActiveMeta" class="kpi-meta">No session running</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Queue &amp; Parked</div>
@@ -84,11 +84,13 @@
               <circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/>
               <path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/>
             </svg>
-            <h2>In-Flight PR</h2>
+            <h2>Running Sessions</h2>
           </div>
-          <span class="pill pill-muted pill-xs">Locked per PR</span>
+          <span id="slotCount" class="pill pill-muted pill-xs">—</span>
         </div>
-        <div id="inFlightBox" class="empty-state">No PR currently in flight.</div>
+        <div id="inFlightBox" class="empty-state">No session running.</div>
+        <h3 class="subhead">Waiting on CI <span class="hint">holds no slot</span></h3>
+        <div id="ciBox" class="empty-state">No items are waiting on CI.</div>
       </div>
 
       <div class="card card-elevated">
@@ -114,14 +116,14 @@
           </svg>
           <div>
             <h2>Quotas &amp; Account Clocks</h2>
-            <p class="card-subtitle">Inactive agy accounts show last-seen only — never switches accounts in background</p>
+            <p class="card-subtitle">Checks never interrupt a running agy session · <span id="quotaRefreshNote"></span></p>
           </div>
         </div>
         <button id="refreshQuotasBtn" class="btn btn-secondary btn-icon" type="button">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
           </svg>
-          <span>Refresh Active Quotas</span>
+          <span>Refresh All Quotas</span>
         </button>
       </div>
       <div id="quotaGrid" class="quota-grid"></div>
@@ -229,9 +231,9 @@
               <line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/>
               <line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>
             </svg>
-            <h2>Global FIFO Queue</h2>
+            <h2>Global Queue</h2>
           </div>
-          <span class="hint">One active PR at a time</span>
+          <span class="hint">Fast lane first, then repos take turns</span>
         </div>
         <div id="queueBox" class="empty-state">Queue is empty.</div>
       </div>
@@ -265,6 +267,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>
