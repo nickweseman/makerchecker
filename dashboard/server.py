@@ -299,6 +299,10 @@ class DashboardApp:
                 "use_next": next((a for a in by_urgency if urgencies[a] and (quotas_merged[a] or {}).get("ok")), None),
                 "quota_refresh": refresh,
                 "asset_version": static_asset_version("app.js"),
+                "asset_versions": {
+                    "app.js": static_asset_version("app.js"),
+                    "style.css": static_asset_version("style.css"),
+                },
                 "log_tail": (st.get("log_tail") or [])[-50:],
             }
 

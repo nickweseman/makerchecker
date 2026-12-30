@@ -34,6 +34,7 @@
         <span id="runnerPill" class="pill pill-muted"><span class="dot"></span>Runner: loading…</span>
         <span id="guiPill" class="pill pill-muted"><span class="dot"></span>GUI: …</span>
         <span id="activeAgyPill" class="pill pill-muted">Active agy: …</span>
+        <span id="updatedAt" class="pill pill-muted updated-pill" title="Last successful dashboard state refresh">Updating…</span>
         <button id="refreshAllBtn" class="btn btn-secondary btn-icon" type="button" title="Refresh dashboard state">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
@@ -49,6 +50,12 @@
     <div id="banner" class="banner hidden" role="status" aria-live="polite">
       <span id="bannerText"></span>
       <button id="bannerClose" class="banner-close" type="button" aria-label="Dismiss">&times;</button>
+    </div>
+    <div id="staleBanner" class="banner banner-err hidden" role="status" aria-live="assertive">
+      <span id="staleBannerText">Connection lost — retrying</span>
+    </div>
+    <div id="assetReloadBanner" class="banner banner-warn hidden" role="status" aria-live="polite">
+      <span id="assetReloadBannerText">Dashboard files updated. Save assignment edits to reload.</span>
     </div>
 
     <!-- Operational KPI Summary Strip -->

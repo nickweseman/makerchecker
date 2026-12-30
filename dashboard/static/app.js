@@ -8,7 +8,14 @@
   let bannerTimer = null;
   let assignmentDirty = false;
   let lastAgentOptionsHtml = "";
-  let loadedAssetVersion = null;
+  const POLL_INTERVAL_MS = 15000;
+  const ASSET_RELOAD_KEY = "mc-dashboard-asset-reload";
+  let lastSuccessAt = null;
+  let lastSuccessLabel = "";
+  let pollFailed = false;
+  let pendingAssetReload = false;
+  let refreshInFlight = false;
+  let refreshAgain = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -27,6 +34,145 @@
 
   function clearBanner() {
     $("banner").classList.add("hidden");
+  }
+
+  const ctClockFormatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Chicago",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
+
+  function formatClockCt(date = new Date()) {
+    return ctClockFormatter.format(date);
+  }
+
+  function versionFromUrl(url) {
+    if (!url) return "";
+    try {
+      return new URL(url, window.location.href).searchParams.get("v") || "";
+    } catch (_) {
+      const match = String(url).match(/[?&]v=([^&]+)/);
+      return match ? decodeURIComponent(match[1]) : "";
+    }
+  }
+
+  function loadedPageAssetVersions() {
+    const script = document.querySelector('script[src*="/static/app.js"]');
+    const style = document.querySelector('link[href*="/static/style.css"]');
+    return {
+      "app.js": versionFromUrl(script && (script.getAttribute("src") || script.src)),
+      "style.css": versionFromUrl(style && (style.getAttribute("href") || style.href)),
+    };
+  }
+
+  function serverAssetVersions(st) {
+    if (!st || typeof st !== "object") return null;
+    const versions = st.asset_versions && typeof st.asset_versions === "object" ? st.asset_versions : null;
+    const appJs = (versions && versions["app.js"]) || st.asset_version || "";
+    const styleCss = (versions && versions["style.css"]) || "";
+    if (!appJs && !styleCss) return null;
+    return { "app.js": String(appJs || ""), "style.css": String(styleCss || "") };
+  }
+
+  function assetReloadToken(versions) {
+    return `${versions["app.js"] || ""}:${versions["style.css"] || ""}`;
+  }
+
+  function assetsMismatch(st) {
+    const server = serverAssetVersions(st);
+    if (!server) return false;
+    const loaded = loadedPageAssetVersions();
+    if (loaded["app.js"] && server["app.js"] && loaded["app.js"] !== server["app.js"]) return true;
+    if (loaded["style.css"] && server["style.css"] && loaded["style.css"] !== server["style.css"]) return true;
+    return false;
+  }
+
+  function showAssetReloadBanner() {
+    const el = $("assetReloadBanner");
+    if (!el) return;
+    const text = $("assetReloadBannerText");
+    if (text) text.textContent = "Dashboard files updated. Save assignment edits to reload.";
+    el.classList.remove("hidden");
+  }
+
+  function hideAssetReloadBanner() {
+    $("assetReloadBanner")?.classList.add("hidden");
+  }
+
+  function requestAssetReload(st) {
+    const server = serverAssetVersions(st);
+    if (!server) return false;
+    const token = assetReloadToken(server);
+    try {
+      if (sessionStorage.getItem(ASSET_RELOAD_KEY) === token) return false;
+      sessionStorage.setItem(ASSET_RELOAD_KEY, token);
+    } catch (_) {}
+    window.location.reload();
+    return true;
+  }
+
+  function maybeReloadForAssets(st) {
+    if (!assetsMismatch(st)) {
+      pendingAssetReload = false;
+      hideAssetReloadBanner();
+      const server = serverAssetVersions(st);
+      if (server) {
+        try {
+          if (sessionStorage.getItem(ASSET_RELOAD_KEY) === assetReloadToken(server)) {
+            sessionStorage.removeItem(ASSET_RELOAD_KEY);
+          }
+        } catch (_) {}
+      }
+      return false;
+    }
+    if (assignmentDirty) {
+      pendingAssetReload = true;
+      showAssetReloadBanner();
+      return false;
+    }
+    return requestAssetReload(st);
+  }
+
+  function renderUpdatedIndicator() {
+    const el = $("updatedAt");
+    if (!el) return;
+    if (!lastSuccessAt) {
+      el.textContent = pollFailed ? "Updated —" : "Updating…";
+      el.className = "pill updated-pill " + (pollFailed ? "pill-err" : "pill-muted");
+      return;
+    }
+    el.textContent = `Updated ${lastSuccessLabel} CT`;
+    el.className = "pill updated-pill " + (pollFailed ? "pill-warn" : "pill-ok");
+  }
+
+  function showStaleBanner() {
+    const el = $("staleBanner");
+    if (!el) return;
+    const when = lastSuccessLabel ? `${lastSuccessLabel} CT` : "never";
+    const msg = `Connection lost — retrying, last updated ${when}`;
+    const text = $("staleBannerText");
+    if (text) text.textContent = msg;
+    else el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  function hideStaleBanner() {
+    $("staleBanner")?.classList.add("hidden");
+  }
+
+  function activeInside(id) {
+    const root = $(id);
+    const active = document.activeElement;
+    return Boolean(root && active && typeof root.contains === "function" && root.contains(active));
+  }
+
+  function selectsAreBusy() {
+    return ["makerSelect", "checkerSelect", "modeSelect", "repoDropdown"].some((id) => {
+      const el = $(id);
+      return el && document.activeElement === el;
+    });
   }
 
   async function apiFetch(url, options = {}) {
@@ -293,7 +439,7 @@
     if (busy && !quotaPollTimer) {
       quotaPollTimer = setTimeout(() => {
         quotaPollTimer = null;
-        loadState().catch(() => {});
+        refreshDashboard();
       }, 3000);
     }
   }
@@ -344,15 +490,13 @@
   }
 
   function renderState(st) {
-    if (st.asset_version) {
-      if (loadedAssetVersion === null) {
-        loadedAssetVersion = st.asset_version;
-      } else if (loadedAssetVersion !== st.asset_version && !assignmentDirty) {
-        window.location.reload();
-        return;
-      }
-    }
+    if (maybeReloadForAssets(st)) return;
     currentState = st;
+    const scrollX = window.scrollX || 0;
+    const scrollY = window.scrollY || 0;
+    const logTop = $("logBox") ? $("logBox").scrollTop : 0;
+    const skipQuotaGrid = activeInside("quotaGrid");
+    const skipSelects = selectsAreBusy();
 
     // Topbar pills
     const runner = st.runner || {};
@@ -410,7 +554,7 @@
     const optionsHtml = agents
       .map((id) => `<option value="${escapeHtml(id)}">${escapeHtml(agentLabel(id))}</option>`)
       .join("");
-    if (optionsHtml !== lastAgentOptionsHtml) {
+    if (!skipSelects && optionsHtml !== lastAgentOptionsHtml) {
       const prevMaker = $("makerSelect").value;
       const prevChecker = $("checkerSelect").value;
       $("makerSelect").innerHTML = optionsHtml;
@@ -421,7 +565,7 @@
         $("checkerSelect").value = prevChecker;
       }
     }
-    if (!assignmentDirty) {
+    if (!assignmentDirty && !skipSelects) {
       $("makerSelect").value = st.config.maker;
       $("checkerSelect").value = st.config.checker;
       $("modeSelect").value = st.config.mode;
@@ -443,15 +587,16 @@
     const byUrgency = st.urgency_order || agents;
     const poolSet = new Set(st.config.agent_pool || []);
     const topRate = Math.max(0, ...byUrgency.map((id) => (urgency[id] ? urgency[id].pct_per_hour : 0)));
-    $("quotaGrid").innerHTML = byUrgency
-      .map((id, i) => {
-        const meta = st.accounts[id] || {};
-        const q = st.quotas ? st.quotas[id] : null;
-        const isStandalone = meta.provider !== "agy";
-        const isActive = isStandalone || id === activeAgyId;
-        const inPool = poolSet.has(id);
-        const body = renderQuota(q, (st.quota_status || {})[id] || { never_checked: !q });
-        return `
+    if (!skipQuotaGrid) {
+      $("quotaGrid").innerHTML = byUrgency
+        .map((id, i) => {
+          const meta = st.accounts[id] || {};
+          const q = st.quotas ? st.quotas[id] : null;
+          const isStandalone = meta.provider !== "agy";
+          const isActive = isStandalone || id === activeAgyId;
+          const inPool = poolSet.has(id);
+          const body = renderQuota(q, (st.quota_status || {})[id] || { never_checked: !q });
+          return `
           <div class="quota-card ${isActive ? "active-card" : ""}" data-agent="${escapeHtml(id)}">
             <div class="quota-title">
               <span class="quota-name" title="${escapeHtml(meta.label || id)}">${escapeHtml(meta.label || id)}</span>
@@ -469,8 +614,9 @@
               <span>In rotation pool</span>
             </label>
           </div>`;
-      })
-      .join("");
+        })
+        .join("");
+    }
     renderQuotaRefresh(st.quota_refresh || {});
 
     // Running slots
@@ -557,7 +703,7 @@
     if (watched.some(isSettingUp) && !setupPollTimer) {
       setupPollTimer = setTimeout(() => {
         setupPollTimer = null;
-        loadState().catch(() => {});
+        refreshDashboard();
       }, 2000);
     }
 
@@ -602,6 +748,9 @@
 
     // Audit Log
     renderLogs();
+
+    if (typeof window.scrollTo === "function") window.scrollTo(scrollX, scrollY);
+    if ($("logBox")) $("logBox").scrollTop = logTop;
   }
 
   function renderRepoDropdown() {
@@ -628,9 +777,32 @@
         .join("");
   }
 
-  async function loadState() {
-    const st = await apiFetch("/api/state");
-    renderState(st);
+  async function refreshDashboard() {
+    if (refreshInFlight) {
+      refreshAgain = true;
+      return;
+    }
+    refreshInFlight = true;
+    try {
+      do {
+        refreshAgain = false;
+        try {
+          const st = await apiFetch("/api/state");
+          lastSuccessAt = new Date();
+          lastSuccessLabel = formatClockCt(lastSuccessAt);
+          pollFailed = false;
+          hideStaleBanner();
+          renderUpdatedIndicator();
+          renderState(st);
+        } catch (_) {
+          pollFailed = true;
+          renderUpdatedIndicator();
+          showStaleBanner();
+        }
+      } while (refreshAgain);
+    } finally {
+      refreshInFlight = false;
+    }
   }
 
   async function loadRepos(force = false) {
@@ -695,6 +867,7 @@
       assignmentDirty = false;
       renderState(st);
       showBanner("Assignment saved to config.json (applies to next PR).", "ok");
+      if (pendingAssetReload || assetsMismatch(st)) requestAssetReload(st);
     } catch (err) {
       showBanner(err.message, "err");
     }
@@ -832,16 +1005,27 @@
     const icon = btn.querySelector(".icon");
     if (icon) icon.classList.add("spin");
     try {
-      await loadState();
-    } catch (err) {
-      showBanner(err.message, "err");
+      await refreshDashboard();
+      if (pollFailed) showBanner("Could not refresh dashboard state.", "err");
     } finally {
       if (icon) icon.classList.remove("spin");
     }
   });
 
-  // Initial load + 15s state refresh (reads state.json only; the runner does all quota checks)
-  loadState().catch((e) => showBanner(e.message, "err"));
+  // Read-only state poll: GET /api/state only. Never refreshes quotas or switches accounts.
+  refreshDashboard();
   loadRepos(false).catch(() => {});
-  setInterval(() => loadState().catch(() => {}), 15000);
+  setInterval(() => {
+    if (document.hidden) return;
+    refreshDashboard();
+  }, POLL_INTERVAL_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshDashboard();
+  });
+  window.addEventListener("focus", () => {
+    refreshDashboard();
+  });
+  window.addEventListener("pageshow", (ev) => {
+    if (ev.persisted) refreshDashboard();
+  });
 })();

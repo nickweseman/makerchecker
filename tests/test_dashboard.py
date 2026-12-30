@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -102,10 +103,14 @@ class TestDashboardHTTP(unittest.TestCase):
             self.assertIn(f"/static/style.css?v={server.static_asset_version('style.css')}", html)
             self.assertIn("Next to claim", html)
             self.assertNotIn("Preferred pair", html)
+            self.assertIn('id="updatedAt"', html)
+            self.assertIn('id="staleBanner"', html)
 
         status, st = self._req("GET", "/api/state")
         self.assertEqual(status, 200)
         self.assertEqual(st["asset_version"], server.static_asset_version("app.js"))
+        self.assertEqual(st["asset_versions"]["app.js"], server.static_asset_version("app.js"))
+        self.assertEqual(st["asset_versions"]["style.css"], server.static_asset_version("style.css"))
 
     def test_static_asset_version_changes_when_app_js_changes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -153,6 +158,44 @@ class TestDashboardHTTP(unittest.TestCase):
         self.assertEqual(saved.maker, "agy:trumpernickel2@yahoo.com")
         self.assertEqual(saved.checker, "agy:controlman756@gmail.com")
         self.assertEqual(saved.mode, "round_robin")
+
+    def test_state_poll_is_read_only(self) -> None:
+        quota_calls = {"claude": 0, "agy": 0}
+
+        def claude_quota():
+            quota_calls["claude"] += 1
+            return quota.QuotaCheckResult(
+                agent="claude",
+                ok=True,
+                windows=[quota.QuotaWindow("session", 90.0, "", 15.0), quota.QuotaWindow("weekly", 95.0, "", 10.0)],
+            )
+
+        def agy_quota(agent, allow_switch=False):
+            quota_calls["agy"] += 1
+            return quota.QuotaCheckResult(
+                agent=agent,
+                ok=True,
+                windows=[quota.QuotaWindow("5h", 50.0, "", 20.0), quota.QuotaWindow("weekly", 80.0, "", 15.0)],
+            )
+
+        self.app.claude_quota_fn = claude_quota
+        self.app.agy_quota_fn = agy_quota
+        status, st = self._req("GET", "/api/state")
+        self.assertEqual(status, 200)
+        self.assertIn("asset_version", st)
+        self.assertEqual(quota_calls, {"claude": 0, "agy": 0})
+
+    def test_dashboard_js_autorefresh(self) -> None:
+        script = Path(__file__).resolve().parent / "test_dashboard_refresh.mjs"
+        proc = subprocess.run(
+            ["node", str(script)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=str(Path(__file__).resolve().parents[1]),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("passed", proc.stdout)
 
     def test_refresh_active_quotas_does_not_switch_accounts(self) -> None:
         status, data = self._req("POST", "/api/quotas/refresh", {})
