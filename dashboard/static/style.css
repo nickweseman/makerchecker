@@ -219,6 +219,11 @@ body {
   background: rgba(255, 255, 255, 0.03);
 }
 
+.updated-pill {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
 /* Main Container */
 .container {
   position: relative;
@@ -419,6 +424,11 @@ body {
   padding: 0 4px;
 }
 .banner-close:hover { opacity: 1; }
+
+#staleBanner,
+#assetReloadBanner {
+  margin-bottom: 14px;
+}
 
 .hidden { display: none !important; }
 
