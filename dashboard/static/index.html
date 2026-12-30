@@ -116,7 +116,7 @@
           </svg>
           <div>
             <h2>Quotas &amp; Account Clocks</h2>
-            <p class="card-subtitle">Checks never interrupt a running agy session · <span id="quotaRefreshNote"></span></p>
+            <p class="card-subtitle">Most urgent first: weekly quota that must be used soonest · Checks never interrupt a running agy session · <span id="quotaRefreshNote"></span></p>
           </div>
         </div>
         <button id="refreshQuotasBtn" class="btn btn-secondary btn-icon" type="button">
@@ -140,7 +140,7 @@
           </svg>
           <div>
             <h2>Maker / Checker Assignment</h2>
-            <p class="card-subtitle">Changes apply to the next PR — active in-flight PRs stay locked</p>
+            <p class="card-subtitle">New items take the most urgent account above its minimum; this pair decides ties and unknown urgency. In-flight PRs stay locked</p>
           </div>
         </div>
         <button id="swapAgentsBtn" class="btn btn-ghost btn-sm btn-icon" type="button" title="Swap Maker and Checker">
@@ -181,7 +181,7 @@
       <div class="assignment-footer">
         <div class="assignment-summary">
           <div class="summary-line">
-            <span class="summary-key">Next PR</span>
+            <span class="summary-key">Preferred pair</span>
             <span id="nextAssignmentText" class="summary-val">—</span>
           </div>
           <div class="summary-line muted small">

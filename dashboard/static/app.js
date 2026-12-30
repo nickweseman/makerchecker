@@ -235,6 +235,31 @@
       ${error}`;
   }
 
+  // Cards are sorted by urgency and the bar is drawn against the most urgent account, so the order
+  // shows without reading numbers. Orange = more than the warning rate would be needed.
+  function renderUrgency(u, q, rank, topRate, isNext) {
+    if (!u) {
+      return `<div class="urgency"><div class="urgency-head"><span class="urgency-rank">Urgency unknown</span></div>
+        <div class="urgency-note">No current weekly figures or reset time</div></div>`;
+    }
+    const width = topRate > 0 ? Math.max(3, (u.pct_per_hour / topRate) * 100) : 0;
+    const notes = [
+      u.warning ? "Quota will probably expire unused" : "",
+      q && !q.ok ? "Under a minimum, so it cannot be claimed" : "",
+      u.stale ? "Computed from stale data (over 1h old)" : "",
+    ].filter(Boolean);
+    return `
+      <div class="urgency ${isNext ? "is-next" : ""} ${u.warning ? "is-warning" : ""} ${u.stale ? "is-stale" : ""}">
+        <div class="urgency-head">
+          <span class="urgency-rank">#${rank} urgency</span>
+          ${isNext ? `<span class="use-next">Use next</span>` : ""}
+        </div>
+        <div class="urgency-track"><div class="urgency-fill" style="width:${width.toFixed(1)}%"></div></div>
+        <div class="urgency-text" title="Weekly window, deadline ${escapeHtml(formatCentralTime(u.deadline))}">${escapeHtml(u.text)}</div>
+        ${notes.map((n) => `<div class="urgency-note">${escapeHtml(n)}</div>`).join("")}
+      </div>`;
+  }
+
   function renderQuotaRefresh(refresh) {
     const busy = refresh.waiting_for_runner || Boolean(refresh.started_at && !refresh.completed_at && !(refresh.pending || []).length);
     const btn = $("refreshQuotasBtn");
@@ -379,14 +404,17 @@
 
     // Quotas & Account clocks
     const activeAgyId = st.active_agy_account ? `agy:${st.active_agy_account}` : null;
-    $("quotaGrid").innerHTML = agents
-      .map((id) => {
+    const urgency = st.quota_urgency || {};
+    const byUrgency = st.urgency_order || agents;
+    const topRate = Math.max(0, ...byUrgency.map((id) => (urgency[id] ? urgency[id].pct_per_hour : 0)));
+    $("quotaGrid").innerHTML = byUrgency
+      .map((id, i) => {
         const meta = st.accounts[id] || {};
         const q = st.quotas ? st.quotas[id] : null;
         const isActive = id === "claude" || id === activeAgyId;
         const body = renderQuota(q, (st.quota_status || {})[id] || { never_checked: !q });
         return `
-          <div class="quota-card ${isActive ? "active-card" : ""}">
+          <div class="quota-card ${isActive ? "active-card" : ""}" data-agent="${escapeHtml(id)}">
             <div class="quota-title">
               <span class="quota-name" title="${escapeHtml(meta.label || id)}">${escapeHtml(meta.label || id)}</span>
               ${
@@ -395,6 +423,7 @@
                   : `<span class="pill pill-muted pill-xs">Inactive login</span>`
               }
             </div>
+            ${renderUrgency(urgency[id], q, i + 1, topRate, id === st.use_next)}
             <div class="clock-note ${meta.severity === "warn" ? "warn" : ""}">${escapeHtml(meta.clock_note || "")}</div>
             ${body}
           </div>`;

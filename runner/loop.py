@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import accounts, adapters, ci, git_ops, quota
+from . import accounts, adapters, ci, git_ops, quota, urgency
 from .config import (
     VALID_AGENTS,
     AuditLogger,
@@ -391,6 +391,10 @@ class RunnerEngine:
             return "low", str(snap["reset_time"])  # cannot recheck now, and it cannot have reset yet
         return status, detail
 
+    def _urgency(self, config: RunnerConfig, state: dict[str, Any], agent: str) -> dict[str, Any] | None:
+        snap = state.setdefault("last_seen_quotas", {}).get(agent)
+        return urgency.compute_urgency(agent, snap, config.burn_warning_pct_per_hour)
+
     def refresh_quotas_if_due(self, config: RunnerConfig, state: dict[str, Any], retry_pending: bool = True) -> None:
         """Refresh all accounts when the dashboard asked or the schedule is due.
 
@@ -481,8 +485,9 @@ class RunnerEngine:
     ) -> tuple[dict[str, str] | None, str]:
         """Choose accounts for this session. Returns (assignment, "") or (None, why it must wait).
 
-        The first claim of an item draws from the pool and locks the pair. Later rounds always use
-        the locked pair and wait for its quota: accounts are never rotated mid-loop.
+        The first claim of an item takes the most urgent accounts above threshold and locks the
+        pair. Later rounds always use the locked pair and wait for its quota: accounts are never
+        rotated mid-loop.
         """
         hist = self._history(state, hist_key)
         parked = state.setdefault("parked", {}).get(hist_key) or {}
@@ -518,15 +523,25 @@ class RunnerEngine:
                 if role not in roles:
                     assignment[role] = first
                     continue
-                rest = [a for a in config.agent_pool if a != first]
-                if role == "checker":  # prefer a different model family from the maker
-                    rest.sort(key=lambda a: is_agy_agent(a) == is_agy_agent(taken or ""))
+                candidates = [a for a in dict.fromkeys([first, *config.agent_pool]) if a != taken]
+
+                def rank(agent: str) -> tuple[bool, float]:
+                    """Checker: another model family than the maker first. Then the most urgent quota;
+                    ties and unknown urgency keep the order dashboard choice, then pool."""
+                    same_family = role == "checker" and is_agy_agent(agent) == is_agy_agent(taken or "")
+                    return same_family, -urgency.rate_of(self._urgency(config, state, agent))
+
+                results: dict[str, tuple[str, str]] = {}
                 low: list[str] = []
                 busy = ""
-                for agent in [first, *rest]:
-                    if agent == taken:
-                        continue
-                    status, detail = self._claim_quota(state, agent)
+                while candidates:
+                    agent = min(candidates, key=rank)
+                    if agent not in results:
+                        results[agent] = self._claim_quota(state, agent)
+                        if results[agent][0] == "ok" and min(candidates, key=rank) != agent:
+                            continue  # its figures were old, and the new ones put another account first
+                    status, detail = results[agent]
+                    candidates.remove(agent)
                     launches_now = role == roles[0]
                     if status == "ok" or (status == "busy" and not launches_now):
                         assignment[role] = agent
@@ -550,8 +565,15 @@ class RunnerEngine:
                         f"No {role} account is above its quota threshold: {', '.join(low)}",
                         f"no {role} account is above its quota threshold; waiting for a reset",
                     )
-            if assignment["maker"] != due["maker"] or assignment["checker"] != due["checker"]:
-                self._log(state, "pool_fallback", f"{hist_key}: quota made the runner pick {assignment} instead of {due}")
+            claimed = {r: self._urgency(config, state, assignment[r]) for r in roles}
+            self._log(
+                state, "account_claimed",
+                f"{hist_key}: " + "; ".join(
+                    f"{r} {assignment[r]} ({urgency.describe_claim(u)})" for r, u in claimed.items()
+                ),
+                assignment=dict(assignment), dashboard_pair=dict(due),
+                pct_per_hour={r: u["pct_per_hour"] if u else None for r, u in claimed.items()},
+            )
             with self._lock:
                 record_assignment(state, assignment, hist_key, due=due)
         with self._lock:

@@ -1074,3 +1074,18 @@ a.gh-link:hover {
 .quota-age { font-size: 12px; padding-top: 4px; border-top: 1px solid var(--border); color: #86efac; }
 .quota-age.is-stale { color: #fcd34d; }
 .quota-never { font-weight: 600; color: #fcd34d; }
+
+/* Quota urgency */
+.urgency { display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.025); --urgency: #64748b; }
+.urgency.is-next { --urgency: var(--cyan); border-color: var(--cyan); background: rgba(56, 189, 248, 0.1); }
+.urgency.is-warning { --urgency: #fb923c; border-color: #fb923c; background: rgba(249, 115, 22, 0.14); }
+.urgency-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 20px; }
+.urgency-rank { font-size: 0.74rem; font-weight: 600; color: var(--text-soft); }
+.use-next { font-size: 0.72rem; font-weight: 700; padding: 1px 9px; border-radius: 999px; background: var(--urgency); color: #08111d; white-space: nowrap; }
+.urgency-track { height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.urgency-fill { height: 100%; border-radius: 999px; background: var(--urgency); }
+.urgency-text { font-size: 0.78rem; font-weight: 600; color: var(--text); }
+.urgency-note { font-size: 0.72rem; color: var(--muted); }
+.urgency.is-warning .urgency-note { color: #fdba74; }
+.urgency.is-stale { border-style: dashed; }
+.urgency.is-stale .urgency-track { opacity: 0.45; }

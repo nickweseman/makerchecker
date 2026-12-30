@@ -82,7 +82,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": (
                 "Get full Maker-Checker status including runner health, active agy account, "
                 "Antigravity GUI state, maker/checker config, next assignment, running slots, "
-                "items waiting on CI, queue, parked items, quotas (with age and errors in quota_status), watched repos, and recent audit logs."
+                "items waiting on CI, queue, parked items, quotas (with age and errors in quota_status, required burn rates in quota_urgency, and the most urgent account in use_next), watched repos, and recent audit logs."
             ),
             "inputSchema": {
                 "type": "object",

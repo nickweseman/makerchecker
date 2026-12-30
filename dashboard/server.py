@@ -12,8 +12,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from runner import accounts, git_ops, quota
+from runner import accounts, git_ops, quota, urgency
 from runner.config import (
+    ACCOUNT_EXPIRES_ON,
     NO_WINDOW,
     SELF_REPO,
     VALID_AGENTS,
@@ -48,7 +49,7 @@ ACCOUNT_METADATA: dict[str, dict[str, Any]] = {
         "provider": "agy",
         "email": "trumpernickel2@yahoo.com",
         "clock_note": "$1.99 promo expires ~mid-Jan 2027 (drops to free)",
-        "expires_on": "2027-01-15",
+        "expires_on": ACCOUNT_EXPIRES_ON["agy:trumpernickel2@yahoo.com"],
         "severity": "warn",
     },
     "agy:controlman756@gmail.com": {
@@ -56,7 +57,7 @@ ACCOUNT_METADATA: dict[str, dict[str, Any]] = {
         "provider": "agy",
         "email": "controlman756@gmail.com",
         "clock_note": "$4.99 × 3 promo — cancel after 3rd charge (~Mar 14, 2027)",
-        "expires_on": "2027-03-14",
+        "expires_on": ACCOUNT_EXPIRES_ON["agy:controlman756@gmail.com"],
         "severity": "info",
     },
     "agy:nick.weseman@gmail.com": {
@@ -222,6 +223,10 @@ class DashboardApp:
             for agent_id in VALID_AGENTS:
                 snaps = [s for s in (self._live_quotas.get(agent_id), (st.get("last_seen_quotas") or {}).get(agent_id)) if s]
                 quotas_merged[agent_id], quota_status[agent_id] = summarize_quota(snaps)
+            urgencies = {
+                a: urgency.compute_urgency(a, q, cfg.burn_warning_pct_per_hour) for a, q in quotas_merged.items()
+            }
+            by_urgency = sorted(VALID_AGENTS, key=lambda a: -urgency.rate_of(urgencies[a]))
             refresh = dict(st.get("quota_refresh") or {})
             requested = cfg.quota_refresh_requested_at
             refresh["requested_at"] = requested
@@ -260,6 +265,7 @@ class DashboardApp:
                     "agent_pool": cfg.agent_pool,
                     "max_ci_fix_rounds": cfg.max_ci_fix_rounds,
                     "quota_refresh_minutes": cfg.quota_refresh_minutes,
+                    "burn_warning_pct_per_hour": cfg.burn_warning_pct_per_hour,
                 },
                 "same_model_warning": same_model_warning,
                 "next_assignment": next_pair,
@@ -272,6 +278,10 @@ class DashboardApp:
                 "parked": st.get("parked") or {},
                 "quotas": quotas_merged,
                 "quota_status": quota_status,
+                "quota_urgency": urgencies,
+                "urgency_order": by_urgency,
+                # An account under a minimum cannot be claimed, so it is never "use next"
+                "use_next": next((a for a in by_urgency if urgencies[a] and quotas_merged[a]["ok"]), None),
                 "quota_refresh": refresh,
                 "log_tail": (st.get("log_tail") or [])[-50:],
             }
