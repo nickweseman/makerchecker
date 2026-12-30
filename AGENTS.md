@@ -5,12 +5,12 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-30)
 
-- **Runner gaps closed (2026-12-30, 121/121 tests passing): merged, NOT running until the runner is restarted once by hand.** Account rotation, CI merge gate, self-update, maker Cloudflare login, local secrets store, "live or NEEDS-NICK" contract. See "Merge gate", "Self-update", "Maker Cloudflare login" and "Local secrets store" below.
+- **Runner gaps closed (2026-12-30, 121/121 tests passing): LIVE on the laptop since 2026-12-30 11:54 Central (`c8003ed`).** Account rotation, CI merge gate, self-update, maker Cloudflare login, local secrets store, "live or NEEDS-NICK" contract. See "Merge gate", "Self-update", "Maker Cloudflare login" and "Local secrets store" below.
   - Verified by tests with fakes and real git repos, and by running the gate read-only on real merged PRs: it would have blocked `lift_log_native` PRs 2, 6 and 8 (failed simulator jobs) and allowed the `lift_log` PRs.
   - **Not verified:** a live rotation, a live blocked merge, a live self-restart through Task Scheduler, and any authenticated maker session (no Cloudflare token is stored yet).
-- **Escalation emails (2026-12-30): switched ON since 2026-12-30 11:09 Central (`c297ce0`), delivery not yet proven.** The runner emails Nick once per `needs-nick` escalation. See "Escalation emails" below.
-  - At switch-on: the three needed Windows user variables were set, the runner was restarted with no session running, and its first poll logged `Escalation email is on` with no errors. That line means only that the settings were found; the token has not been used yet.
-  - Verified by tests with Cloudflare mocked, and the label and comment reads against a real closed escalation. **Not verified:** a real send, the token, and arrival in the inbox.
+- **Escalation emails (2026-12-30): switched ON since 2026-12-30 11:09 Central (`c297ce0`), Cloudflare accepts the sends (first ones 2026-12-30 11:49 Central); arrival not confirmed by Nick yet.** The runner emails Nick once per `needs-nick` escalation. See "Escalation emails" below.
+  - At switch-on: the three needed Windows user variables were set, the runner was restarted with no session running, and its first poll logged `Escalation email is on` with no errors.
+  - Verified by tests with Cloudflare mocked, and the label and comment reads against a real closed escalation. Real sends were accepted by Cloudflare on 2026-12-30. **Not verified:** arrival in the inbox.
 - **Quota urgency (2026-12-30): LIVE on the laptop since 2026-12-30 09:58 Central (`b24e46a`).** See "Quota urgency" below.
   - At go-live: both tasks restarted with an empty queue, the runner polled without errors, `/api/state` ranked the live accounts as expected, public `/` and `/oauth/authorize` returned 302 and `/mcp` without a token 401.
   - Verified by tests with seeded 2026-12-30 figures and by eye in the built-in Chromium (use next, warning, stale, under-minimum and unknown states).
@@ -240,10 +240,9 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 
 ## Where work picks up next
 
-- **Start the merged runner once by hand** (the old one cannot update itself): with no session running, `git pull` in `C:\dev\maker_checker`, then rerun `MakerChecker-Runner`. The log must show `runner_started` with the new commit. After that it updates itself.
 - **Store the `maker-deploy` token**, then prove it from a maker session: `npx wrangler whoami`, and `npm run inbox:dry-run` in `warranty_tracker`.
-- **Prove escalation email delivery.** At the next real `needs-nick`, the log shows `escalation_email_sent` (Cloudflare accepted it) or `escalation_email_failed` with the reason. Call it live only when Nick confirms the email arrived; then record that here and in Status.
-- `index` PR 2 was waiting on 2026-12-30 for its locked account's quota (reset about 14:45 Central) to start maker round 2. It should continue by itself.
+- **Five items were waiting on 2026-12-30 because makers had no Cloudflare login:** `android_tv#1`, `index#3`, `repair_tracker#1`, `murdoku#1`, `home#1`. Once the token works, put `needs-maker` back on them. `index#3` also needs the watchdog's `CF_API_TOKEN`.
+- **Confirm escalation email arrival:** Cloudflare accepted the 2026-12-30 sends (`escalation_email_sent`). Call it working only when Nick says they are in the inbox.
 - If Antigravity is open, an item that picks an agy account other than the logged-in one waits until it is closed.
 
 0. **Watch the new runner's first real CI work** (live since 2026-12-30; parallel sessions are proven): the first `CI_PENDING` item and the first automatic CI re-run.
