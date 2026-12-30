@@ -7,7 +7,7 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 - **Runner gaps closed (2026-12-30, 121/121 tests passing): LIVE on the laptop since 2026-12-30 11:54 Central (`c8003ed`).** Account rotation, CI merge gate, self-update, maker Cloudflare login, local secrets store, "live or NEEDS-NICK" contract. See "Merge gate", "Self-update", "Maker Cloudflare login" and "Local secrets store" below.
   - Verified by tests with fakes and real git repos, and by running the gate read-only on real merged PRs: it would have blocked `lift_log_native` PRs 2, 6 and 8 (failed simulator jobs) and allowed the `lift_log` PRs. Self-update verified live on 2026-12-30 11:55 Central: a push to `master` restarted the idle runner by itself (`c8003ed` to `af6d281`).
-  - **Not verified:** a live rotation, a live blocked merge, and any authenticated maker session (no Cloudflare token is stored yet).
+  - **Not verified:** a live rotation and a live blocked merge. The maker login works since 2026-12-30 12:18 Central: with a maker's environment, `whoami`, `d1 list`, `pages project list` and the `warranty_tracker` inbox dry run all succeed, and checkers do not get the token.
 - **Escalation emails (2026-12-30): switched ON since 2026-12-30 11:09 Central (`c297ce0`), Cloudflare accepts the sends (first ones 2026-12-30 11:49 Central); arrival not confirmed by Nick yet.** The runner emails Nick once per `needs-nick` escalation. See "Escalation emails" below.
   - At switch-on: the three needed Windows user variables were set, the runner was restarted with no session running, and its first poll logged `Escalation email is on` with no errors.
   - Verified by tests with Cloudflare mocked, and the label and comment reads against a real closed escalation. Real sends were accepted by Cloudflare on 2026-12-30. **Not verified:** arrival in the inbox.
@@ -240,8 +240,8 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 
 ## Where work picks up next
 
-- **Store the `maker-deploy` token**, then prove it from a maker session: `npx wrangler whoami`, and `npm run inbox:dry-run` in `warranty_tracker`.
-- **Five items were waiting on 2026-12-30 because makers had no Cloudflare login:** `android_tv#1`, `index#3`, `repair_tracker#1`, `murdoku#1`, `home#1`. Once the token works, put `needs-maker` back on them. `index#3` also needs the watchdog's `CF_API_TOKEN`.
+- **Requeued on 2026-12-30 after the maker login was stored:** `home#1`, `murdoku#1`, `repair_tracker#1` and `index#3`. Nick's decision for the first three: D1 migrations run inside the Pages build when `CF_PAGES_BRANCH=master`, with the token and account ID as Production variables, and no GitHub Actions deploy path. Both values are in the secrets store for those apps.
+- **`maker-deploy` cannot read Workers logs or KV, or edit DNS.** An item that needs those (`index#3` A5 may) ends in `needs-nick` unless a synthetic test is accepted.
 - **Confirm escalation email arrival:** Cloudflare accepted the 2026-12-30 sends (`escalation_email_sent`). Call it working only when Nick says they are in the inbox.
 - If Antigravity is open, an item that picks an agy account other than the logged-in one waits until it is closed.
 
