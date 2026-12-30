@@ -1,4 +1,4 @@
-"""Model-neutral prompt builders, CLI adapters (agy & claude via stdin), and verdict parsers."""
+"""Model-neutral prompt builders, CLI adapters (agy, claude, grok), and verdict parsers."""
 
 from __future__ import annotations
 
@@ -6,17 +6,19 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 from . import secrets_store
-from .config import NO_WINDOW, get_repo_root, is_agy_agent
-from .quota import clean_claude_env, find_agy_exe, find_claude_exe
+from .config import DEFAULT_GROK_MODEL, INCLUDED_GROK_MODELS, NO_WINDOW, get_repo_root, is_agy_agent
+from .quota import clean_claude_env, clean_grok_env, find_agy_exe, find_claude_exe, find_grok_exe
 
 _VERDICT_RE = re.compile(r"^VERDICT:\s*(APPROVED|DEFECTS|NEEDS-NICK)$")
 _MAKER_STATUS_RE = re.compile(r"^MAKER_STATUS:\s*(READY|CI_PENDING|NEEDS-NICK)$")
 _CI_RUNS_RE = re.compile(r"^CI_RUNS:\s*(.*)$", re.MULTILINE)
+GROK_CHECKER_DISALLOWED_TOOLS = "StrReplace,Write,Delete,EditNotebook"
 
 
 @dataclass
@@ -133,8 +135,19 @@ def parse_ci_runs(text: str) -> list[int]:
     return list(dict.fromkeys(int(x) for x in re.findall(r"(?<![\w])\d{6,}(?!\w)", found[-1])))
 
 
-def build_cli_command(agent: str, role: str) -> tuple[list[str], dict[str, str] | None]:
-    """Build the verified stdin-based CLI command and env for agy or claude.
+def prompt_delivery(agent: str) -> str:
+    """How the prompt is delivered to the CLI: 'file' (--prompt-file) or 'stdin'."""
+    return "file" if agent == "grok" else "stdin"
+
+
+def build_cli_command(
+    agent: str,
+    role: str,
+    *,
+    grok_model: str = DEFAULT_GROK_MODEL,
+    prompt_file: Path | None = None,
+) -> tuple[list[str], dict[str, str] | None]:
+    """Build the verified CLI command and env for agy, claude, or grok.
 
     Only makers get the Cloudflare login: checkers are read-only and must not be able to deploy.
     """
@@ -175,11 +188,33 @@ def build_cli_command(agent: str, role: str) -> tuple[list[str], dict[str, str] 
         ]
         return cmd, ({**os.environ, **cloudflare} if cloudflare else None)
 
+    if agent == "grok":
+        if grok_model not in INCLUDED_GROK_MODELS:
+            raise ValueError(
+                f"Refusing non-included Grok model '{grok_model}'; allowed: {', '.join(INCLUDED_GROK_MODELS)}"
+            )
+        exe = find_grok_exe()
+        if not exe:
+            raise FileNotFoundError("grok.exe not found")
+        cmd = [
+            str(exe),
+            "--output-format",
+            "json",
+            "-m",
+            grok_model,
+            "--always-approve",
+        ]
+        if prompt_file is not None:
+            cmd.extend(["--prompt-file", str(prompt_file)])
+        if role != "maker":
+            cmd.extend(["--disallowed-tools", GROK_CHECKER_DISALLOWED_TOOLS])
+        return cmd, {**clean_grok_env(), **cloudflare}
+
     raise ValueError(f"Unsupported agent: {agent}")
 
 
 def extract_cli_response(agent: str, raw_stdout: str) -> tuple[bool, str, str]:
-    """Extract (ok, response_text, error) from JSON stdout of agy or claude."""
+    """Extract (ok, response_text, error) from JSON stdout of agy, claude, or grok."""
     text = raw_stdout.strip()
     if not text:
         return False, "", "Empty stdout from agent CLI"
@@ -187,11 +222,24 @@ def extract_cli_response(agent: str, raw_stdout: str) -> tuple[bool, str, str]:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         return False, text, f"Non-JSON stdout from agent CLI: {exc}"
+    if not isinstance(data, dict):
+        return False, text, "Agent CLI JSON stdout was not an object"
 
     if agent == "claude":
         is_error = bool(data.get("is_error"))
         result = str(data.get("result") or "")
         return (not is_error), result, (result if is_error else "")
+
+    if agent == "grok":
+        is_error = bool(data.get("is_error"))
+        subtype = str(data.get("subtype") or "")
+        raw_text = data.get("text") if data.get("text") is not None else data.get("result")
+        response = str(raw_text or "")
+        ok = (not is_error) and (not subtype.startswith("error"))
+        if not ok:
+            err = str(data.get("error") or response or f"grok error (subtype={subtype or 'unknown'})")
+            return False, response, err
+        return True, response, ""
 
     status = str(data.get("status") or "")
     response = str(data.get("response") or "")
@@ -206,40 +254,60 @@ def run_agent_cli(
     cwd: Path,
     timeout_seconds: int,
     on_pid: Callable[[int], None] | None = None,
+    *,
+    grok_model: str = DEFAULT_GROK_MODEL,
 ) -> AgentRunResult:
-    """Launch agy or claude headless with prompt on stdin, enforcing timeout and tracking PID."""
-    cmd, env = build_cli_command(agent, role)
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        creationflags=NO_WINDOW,
-    )
-    if on_pid is not None:
-        on_pid(proc.pid)
-
+    """Launch agy, claude, or grok headless, enforcing timeout and tracking PID."""
+    delivery = prompt_delivery(agent)
+    prompt_path: Path | None = None
     try:
-        stdout, stderr = proc.communicate(input=prompt, timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate()
-        return AgentRunResult(
-            ok=False,
-            agent=agent,
-            role=role,
-            response_text="",
-            exit_code=-1,
-            timed_out=True,
-            error=f"{role} session timed out after {timeout_seconds}s",
-            raw_stdout=stdout or "",
-            raw_stderr=stderr or "",
+        if delivery == "file":
+            fd, tmp_name = tempfile.mkstemp(prefix="mc-prompt-", suffix=".txt")
+            prompt_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(prompt)
+
+        cmd, env = build_cli_command(agent, role, grok_model=grok_model, prompt_file=prompt_path)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdin=subprocess.PIPE if delivery == "stdin" else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            creationflags=NO_WINDOW,
         )
+        if on_pid is not None:
+            on_pid(proc.pid)
+
+        try:
+            stdout, stderr = proc.communicate(
+                input=prompt if delivery == "stdin" else None,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+            return AgentRunResult(
+                ok=False,
+                agent=agent,
+                role=role,
+                response_text="",
+                exit_code=-1,
+                timed_out=True,
+                error=f"{role} session timed out after {timeout_seconds}s",
+                raw_stdout=stdout or "",
+                raw_stderr=stderr or "",
+            )
+    finally:
+        if prompt_path is not None:
+            try:
+                prompt_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     ok, response_text, err = extract_cli_response(agent, stdout or "")
     if proc.returncode != 0 and ok:

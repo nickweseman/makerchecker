@@ -56,7 +56,7 @@ for far less of his active time. "Mostly I am the limiting factor not the usage.
 ## Agent-agnostic maker/checker
 
 - Maker and checker are NOT fixed to one agent by design — either role can
-  be Claude or any of the three agy accounts (dashboard below).
+  be Claude, Grok Build, or any of the three agy accounts (dashboard below).
 - Assignment mode is a dashboard setting (Nick, Dec 27, 2026):
   **Persistent** (default on first run) or **Round robin**.
   - Persistent: Nick's dashboard selection stays until he changes it.
@@ -72,7 +72,7 @@ for far less of his active time. "Mostly I am the limiting factor not the usage.
   of quota (see "Quota preflight").
 - Role instruction files (`MAKER.md` / `CHECKER.md`) are model-neutral; the
   same text is fed to either agent. Same evidence format either way.
-  Runner has thin per-CLI adapters (`agy -p`, `claude -p`).
+  Runner has thin per-CLI adapters (`agy`, `claude -p`, `grok --prompt-file`).
 - Permissions parity: maker gets write access in the clone; checker gets
   its own checkout + test-run + review-post, and any file changes it makes
   are discarded and flagged (see Implementation contracts).
@@ -86,6 +86,7 @@ selector with exactly these choices:
 - agy — trumpernickel2@yahoo.com
 - agy — controlman756@gmail.com (confirmed by Nick Dec 27, 2026)
 - agy — nick.weseman@gmail.com
+- Grok Build (`grok`, 14-day Premium trial expiring Jan 13, 2027; pinned to trial-included Grok/Composer models only)
 
 These are Nick's three captured Antigravity switching accounts. Note the
 account clocks: trumpernickel2's $1.99 promo expires ~mid-Jan 2027 then drops
@@ -238,9 +239,11 @@ maker round you can't afford to check wastes the most.
 - agy: `agy usage --json` — exact `remaining_fraction` / `reset_time` per
   bucket, zero quota cost.
 - Claude: `claude -p "/usage"` — session/weekly percentages + reset times.
+- Grok Build: `grok usage --json` — weekly `usedPercent` + `resetsAt`, zero quota cost.
 - Thresholds (Nick, Dec 27, 2026), applied per agent in either role:
   an agy round requires 5-hour >= 20% and weekly >= 15% remaining;
-  a Claude round requires session >= 15% and weekly >= 10% remaining.
+  a Claude round requires session >= 15% and weekly >= 10% remaining;
+  a Grok Build round requires weekly >= 15% remaining.
   Always keep ~10% interactive reserve for Nick. Below threshold = move
   to the next agy account; park only when none can start.
 - Cost model: issue size label (S/M/L) set at filing, refined by history —

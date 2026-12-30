@@ -640,14 +640,8 @@ a.gh-link:hover {
 /* Quotas Grid */
 .quota-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 12px;
-}
-
-@media (max-width: 1040px) {
-  .quota-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 
 @media (max-width: 560px) {
@@ -770,6 +764,24 @@ a.gh-link:hover {
   justify-content: space-between;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.pool-toggle {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.76rem;
+  color: var(--text-soft);
+  cursor: pointer;
+  user-select: none;
+}
+
+.pool-toggle input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 /* Assignment Section */

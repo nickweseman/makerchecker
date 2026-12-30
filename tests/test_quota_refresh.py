@@ -60,7 +60,7 @@ class TestRefreshAll(QuotaCase):
         self.assertTrue(payload["quota_refresh"]["completed_at"])
         self.assertTrue(all(s["age_seconds"] < 5 for s in payload["quota_status"].values()))
         self.eng.refresh_quotas_if_due(config.load_config(self.home), self.eng.state)
-        self.assertEqual(len(self.quota_calls), 4)  # one request, one refresh
+        self.assertEqual(len(self.quota_calls), len(config.VALID_AGENTS))  # one request, one refresh
 
     def test_failed_refresh_keeps_last_good_value_and_shows_error(self) -> None:
         old = ago(hours=2)
@@ -77,18 +77,19 @@ class TestRefreshAll(QuotaCase):
         self.assertEqual(payload["quota_status"][AGY3]["error"], "agy usage failed (1)")
 
     def test_schedule_and_off_switch(self) -> None:
+        n = len(config.VALID_AGENTS)
         self.write_config(quota_refresh_minutes=60)
         self.tick()
-        self.assertEqual(len(self.quota_calls), 4)
+        self.assertEqual(len(self.quota_calls), n)
         self.tick()
-        self.assertEqual(len(self.quota_calls), 4)
+        self.assertEqual(len(self.quota_calls), n)
         self.eng.state["quota_refresh"]["started_at"] = ago(minutes=61)
         self.tick()
-        self.assertEqual(len(self.quota_calls), 8)
+        self.assertEqual(len(self.quota_calls), 2 * n)
         self.write_config(quota_refresh_minutes=0)
         self.eng.state["quota_refresh"]["started_at"] = ago(days=1)
         self.tick()
-        self.assertEqual(len(self.quota_calls), 8)
+        self.assertEqual(len(self.quota_calls), 2 * n)
 
     def test_a3_refresh_never_switches_under_a_running_session(self) -> None:
         self.write_config(maker=AGY2, checker="claude", quota_refresh_minutes=60)
@@ -101,7 +102,7 @@ class TestRefreshAll(QuotaCase):
         self.app().request_quota_refresh()
         st = self.tick()
         self.assertEqual(self.active, running_login)
-        self.assertEqual(sorted(self.quota_calls), sorted([("claude", True), (AGY2, False)]))  # False = may not switch
+        self.assertEqual(sorted(self.quota_calls), sorted([("claude", True), (AGY2, False), ("grok", True)]))  # False = may not switch
         self.assertEqual(st["quota_refresh"]["pending"], [AGY1, AGY3])
         self.assertIn("Not checked: agy login is in use", self.snaps()[AGY3]["last_error"])
 

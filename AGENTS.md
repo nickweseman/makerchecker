@@ -5,7 +5,14 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-30)
 
-- **Bug-fix sweep (2026-12-30, 140/140 tests passing, `node --check dashboard/static/app.js` clean): pushed to `master`.** `MakerChecker-Runner` self-updates on its next idle poll; rerun `MakerChecker-Dashboard` in Task Scheduler to pick up the `dashboard/` Python changes (static UI files are served directly from disk).
+- **Grok Build added as fifth agent (`grok`, 2026-12-30):**
+  - `grok` CLI `2.0.31` installed at `C:\Users\nickw\.grok\bin\grok.exe` (signed in to Premium trial, `ACCOUNT_EXPIRES_ON["grok"] = "2027-01-13"`).
+  - **Included models only:** `grok_model` config option defaults to `grok-4.7` (allowlist: `grok-4.7`, `grok-4.6`, `grok-4.5`, `composer-2.5`) and is passed explicitly via `-m <grok_model>` so third-party models (which bill at API list price) can never be selected. `XAI_API_KEY` is stripped from child env (`clean_grok_env()`).
+  - **Headless adapter (`runner/adapters.py`):** delivers prompt via temporary `--prompt-file` (deleted after the run) with `--output-format json --always-approve`. Maker gets the Cloudflare login env; checker does not, and passes `--disallowed-tools StrReplace,Write,Delete,EditNotebook`.
+  - **Quota (`runner/quota.py`):** `grok usage --json` works directly (`status: "ok"`, `period: "weekly"`, `usedPercent`, `resetsAt`), parsed into the `weekly` `QuotaWindow` with threshold >= 15% (`GROK_MIN_WEEKLY_PCT`).
+  - **Model family & pool:** `agent_family()` (`claude` / `agy` / `grok`) replaces the `is_agy_agent` comparison in `runner/loop.py` `rank()` and the dashboard same-model warning. `load_config()` performs a one-time persisted migration (`pool_migrated_agents`) appending `grok` to an existing saved `agent_pool` without changing the preferred pair. Dashboard renders all five accounts with a per-account rotation pool toggle.
+  - **Verified:** 152/152 unit & HTTP tests (`python -m unittest discover -s tests -v`, including 12 new tests in `tests/test_grok.py`), `node --check dashboard/static/app.js`, live `quota.check_agent_quota("grok")` (`weekly: 99.96%`), live headless `adapters.run_agent_cli("grok", "maker"|"checker", ...)` smoke runs, and built-in Chromium screenshot of the 5-account seeded dashboard. **Not verified:** Edge browser check.
+- **Bug-fix sweep (2026-12-30, pushed to `master`):** `MakerChecker-Runner` self-updates on its next idle poll; rerun `MakerChecker-Dashboard` in Task Scheduler to pick up the `dashboard/` Python changes (static UI files are served directly from disk).
   - **Runner state machine (`runner/loop.py`, `runner/ci.py`, `runner/selfupdate.py`):**
     - `release_login()` now clears `quota_refresh.restore_to`/`restore_from` after restoring the `agy` login so a later manual switch is not reverted on the next poll.
     - `_claim_assignment()` and `_rotate()` now park as `gui` (instead of falsely parking as `quota` with a GitHub pause comment) when Antigravity GUI blocks non-first candidates.

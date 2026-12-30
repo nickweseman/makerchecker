@@ -45,6 +45,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         },
         "agy_exe": str(quota.find_agy_exe() or ""),
         "claude_exe": str(quota.find_claude_exe() or ""),
+        "grok_exe": str(quota.find_grok_exe() or ""),
         "next_assignment": choose_next_assignment(cfg, state) if cfg else None,
         "watched_repos": [w.repo for w in cfg.watched_repos] if cfg else [],
         "runner_state": state.get("runner"),
@@ -54,6 +55,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if args.check_quota:
         q_out = {}
         q_out["claude"] = quota.check_claude_quota().to_dict()
+        q_out["grok"] = quota.check_grok_quota().to_dict()
         if active_agy:
             q_out[f"agy:{active_agy}"] = quota.check_agy_quota(f"agy:{active_agy}", allow_switch=False).to_dict()
         out["live_quotas"] = q_out

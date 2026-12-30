@@ -12,11 +12,13 @@ from typing import Any, Callable
 
 from . import accounts, adapters, ci, git_ops, notify, quota, selfupdate, urgency
 from .config import (
+    DEFAULT_GROK_MODEL,
     VALID_AGENTS,
     AuditLogger,
     RunnerConfig,
     RunnerLock,
     WatchedRepo,
+    agent_family,
     agy_email,
     get_home_dir,
     is_agy_agent,
@@ -605,7 +607,7 @@ class RunnerEngine:
                 def rank(agent: str) -> tuple[bool, float]:
                     """Checker: another model family than the maker first. Then the most urgent quota;
                     ties and unknown urgency keep the order dashboard choice, then pool."""
-                    same_family = role == "checker" and is_agy_agent(agent) == is_agy_agent(taken or "")
+                    same_family = role == "checker" and agent_family(agent) == agent_family(taken or "")
                     return same_family, -urgency.rate_of(self._urgency(config, state, agent))
 
                 results: dict[str, tuple[str, str]] = {}
@@ -955,7 +957,10 @@ class RunnerEngine:
         )
         self._log(state, "maker_start", f"Launching maker {maker} on {item.repo}#{item.number}",
                   round=entry["round"], slot=entry["slot"])
-        result = self._run_agent(state, entry, "maker", prompt, cwd, config.maker_timeout_seconds, hist_key, release_login)
+        result = self._run_agent(
+            state, entry, "maker", prompt, cwd, config.maker_timeout_seconds, hist_key, release_login,
+            grok_model=config.grok_model,
+        )
         status = adapters.parse_maker_status(result.response_text)
         self._log(
             state,
@@ -1021,6 +1026,8 @@ class RunnerEngine:
         timeout_seconds: int,
         hist_key: str,
         release_login: Callable[[], None],
+        *,
+        grok_model: str = DEFAULT_GROK_MODEL,
     ) -> adapters.AgentRunResult:
         agent = entry["locked_assignment"][role]
 
@@ -1028,7 +1035,10 @@ class RunnerEngine:
             self._set(entry, pid=pid)
             self._persist(state)
 
-        result = self.agent_runner(agent, role, prompt, cwd, timeout_seconds, on_pid)
+        if self.agent_runner is adapters.run_agent_cli:
+            result = self.agent_runner(agent, role, prompt, cwd, timeout_seconds, on_pid, grok_model=grok_model)
+        else:
+            result = self.agent_runner(agent, role, prompt, cwd, timeout_seconds, on_pid)
         self._record_post_round_quota(state, agent, hist_key, role)
         release_login()
         return result
@@ -1379,7 +1389,10 @@ class RunnerEngine:
         )
         self._log(state, "checker_start", f"Launching checker {checker} on {item.repo}#{item.number}",
                   round=entry["round"], slot=entry["slot"])
-        result = self._run_agent(state, entry, "checker", prompt, cwd, config.checker_timeout_seconds, hist_key, release_login)
+        result = self._run_agent(
+            state, entry, "checker", prompt, cwd, config.checker_timeout_seconds, hist_key, release_login,
+            grok_model=config.grok_model,
+        )
 
         # Enforce read-only checker contract: discard any modified files and flag in PR
         dirty_files = git_ops.enforce_checker_readonly(cwd)

@@ -16,7 +16,7 @@ from runner import accounts, adapters, ci, config, git_ops, loop, quota, state
 from runner.github_ops import QueueItem
 
 A, B, C = "o/alpha", "o/beta", "o/gamma"
-AGY1, AGY2, AGY3 = config.VALID_AGENTS[1:]
+AGY1, AGY2, AGY3 = [a for a in config.VALID_AGENTS if config.is_agy_agent(a)]
 SHA = "a" * 40
 NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
 SUPERSEDED = "Canceling since a higher priority waiting request for ios-refs/pull/6/merge exists"
