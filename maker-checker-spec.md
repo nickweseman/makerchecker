@@ -457,3 +457,15 @@ Approved changes to this spec after the original design.
   secrets store. Work that is not live, or cannot be verified live, ends in
   `needs-nick` with the exact blocker, never "merged, plus commands". Reason:
   `warranty_tracker#1` was merged but not live.
+- 2026-12-30 (Nick): explicit assignment beats quota urgency. Replaces the
+  earlier 2026-12-30 "dashboard's pair decides only ties and unknown urgency"
+  rule. The explicit assignment (`config.maker` / `config.checker`, with
+  round-robin swapping via `choose_next_assignment`) claims for both roles
+  whenever eligible (even if another account is more urgent, even if the
+  explicit checker is the same model family, and even if the explicit agent is
+  not in `agent_pool`). Urgency becomes fallback-only when the explicit agent
+  is ineligible (`low`, `busy` when launching now, `gui`, `error`, or taken by
+  maker), using the existing pool ranking (checker: other model family first,
+  then most urgent; maker: most urgent). The dashboard "Use next" badge stays
+  as advisory burn-or-lose info. Reason: `lift_log#7` was claimed by an `agy`
+  account after Nick explicitly set `maker=grok`.

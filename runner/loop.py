@@ -546,10 +546,14 @@ class RunnerEngine:
     ) -> tuple[dict[str, str] | None, str]:
         """Choose accounts for this session. Returns (assignment, "") or (None, why it must wait).
 
-        The first claim of an item takes the most urgent accounts above threshold and locks the
-        pair. Later rounds use the locked pair, but an account that fails its quota check is
-        replaced at once by the next agy account in pool order that passes. The item waits only
-        when none does.
+        The first claim of an item honors the explicit assignment (dashboard / MCP choice, with
+        round-robin swapping applied) whenever that agent's quota check is ok (or busy when it does
+        not launch now), even if another account has higher urgency, even if the explicit checker is
+        the same model family, and even if the explicit agent is not in `agent_pool`. Only when the
+        explicit agent is ineligible (low, busy when launching now, gui, error, or already taken by
+        maker) does it fall back to the remaining `agent_pool` ranked by urgency (checker: other
+        model family first, then most urgent; maker: most urgent). Later rounds use the locked pair,
+        rotating to the next agy account in pool order on quota failure as before.
         """
         hist = self._history(state, hist_key)
         parked = state.setdefault("parked", {}).get(hist_key) or {}
@@ -594,26 +598,46 @@ class RunnerEngine:
         else:
             due = choose_next_assignment(config, state)
             assignment = {}
+            claim_info: dict[str, dict[str, Any]] = {}
             for role in ("maker", "checker"):
-                first = due[role]
-                if first == assignment.get("maker"):
-                    first = due["maker"]  # the maker fell back to the checker's account
+                explicit = due[role]
                 taken = assignment.get("maker")
                 if role not in roles:
-                    assignment[role] = first
+                    assignment[role] = due["maker"] if explicit == taken else explicit
                     continue
-                candidates = [a for a in dict.fromkeys([first, *config.agent_pool]) if a != taken]
+                launches_now = role == roles[0]
+                low: list[str] = []
+                busy = ""
+                gui = ""
+                fallback_reason = ""
+
+                if explicit != taken:
+                    status, detail = self._claim_quota(state, explicit)
+                    if status == "ok" or (status == "busy" and not launches_now):
+                        assignment[role] = explicit
+                        claim_info[role] = {"mode": "explicit", "explicit": explicit, "reason": None}
+                        continue
+                    fallback_reason = status
+                    if status == "low":
+                        low.append(explicit + (f" (resets {detail})" if detail else ""))
+                    elif status == "gui":
+                        gui = gui or detail
+                    elif status == "error":
+                        low.append(f"{explicit} (could not be checked: {detail})")
+                    elif status == "busy":
+                        busy = busy or detail
+                else:
+                    fallback_reason = "taken"
+
+                candidates = [a for a in dict.fromkeys(config.agent_pool) if a != taken and a != explicit]
 
                 def rank(agent: str) -> tuple[bool, float]:
-                    """Checker: another model family than the maker first. Then the most urgent quota;
-                    ties and unknown urgency keep the order dashboard choice, then pool."""
+                    """Fallback ranking: checker prefers another model family than the maker first,
+                    then the most urgent quota; ties and unknown urgency keep pool order."""
                     same_family = role == "checker" and agent_family(agent) == agent_family(taken or "")
                     return same_family, -urgency.rate_of(self._urgency(config, state, agent))
 
                 results: dict[str, tuple[str, str]] = {}
-                low: list[str] = []
-                busy = ""
-                gui = ""
                 while candidates:
                     agent = min(candidates, key=rank)
                     if agent not in results:
@@ -622,22 +646,18 @@ class RunnerEngine:
                             continue  # its figures were old, and the new ones put another account first
                     status, detail = results[agent]
                     candidates.remove(agent)
-                    launches_now = role == roles[0]
                     if status == "ok" or (status == "busy" and not launches_now):
                         assignment[role] = agent
+                        claim_info[role] = {"mode": "fallback", "explicit": explicit, "reason": fallback_reason}
                         break
                     if status == "low":
                         low.append(agent + (f" (resets {detail})" if detail else ""))
                     elif status == "gui":
-                        if agent == first:
-                            return None, self._park(state, hist_key, item, "gui", detail)
                         gui = gui or detail
-                    elif agent == first and status == "busy":
-                        return None, detail
                     elif status == "error":
                         low.append(f"{agent} (could not be checked: {detail})")
                     elif status == "busy":
-                        busy = detail
+                        busy = busy or detail
                 else:
                     if busy:
                         return None, busy
@@ -649,13 +669,22 @@ class RunnerEngine:
                         f"no {role} account is above its quota threshold; waiting for a reset",
                     )
             claimed = {r: self._urgency(config, state, assignment[r]) for r in roles}
+
+            def _describe_role_claim(r: str) -> str:
+                info = claim_info[r]
+                urg = urgency.describe_claim(claimed[r])
+                if info["mode"] == "explicit":
+                    return f"{r} {assignment[r]} (explicit; {urg})"
+                return f"{r} {assignment[r]} (fallback from {info['explicit']}: {info['reason']}; {urg})"
+
             self._log(
                 state, "account_claimed",
-                f"{hist_key}: " + "; ".join(
-                    f"{r} {assignment[r]} ({urgency.describe_claim(u)})" for r, u in claimed.items()
-                ),
-                assignment=dict(assignment), dashboard_pair=dict(due),
+                f"{hist_key}: " + "; ".join(_describe_role_claim(r) for r in roles),
+                assignment=dict(assignment),
+                dashboard_pair=dict(due),
                 pct_per_hour={r: u["pct_per_hour"] if u else None for r, u in claimed.items()},
+                claim_mode={r: claim_info[r]["mode"] for r in roles},
+                fallback_reasons={r: claim_info[r]["reason"] for r in roles if claim_info[r]["mode"] == "fallback"},
             )
             with self._lock:
                 record_assignment(state, assignment, hist_key, due=due)

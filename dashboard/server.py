@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import subprocess
 import threading
 import urllib.parse
@@ -296,6 +298,7 @@ class DashboardApp:
                 # An account under a minimum cannot be claimed, so it is never "use next"
                 "use_next": next((a for a in by_urgency if urgencies[a] and (quotas_merged[a] or {}).get("ok")), None),
                 "quota_refresh": refresh,
+                "asset_version": static_asset_version("app.js"),
                 "log_tail": (st.get("log_tail") or [])[-50:],
             }
 
@@ -492,6 +495,26 @@ class DashboardApp:
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_STATIC_ASSET_RE = re.compile(r'/static/(style\.css|app\.js)(?:\?v=[^"\']*)?')
+
+
+def static_asset_version(filename: str, static_dir: Path | None = None) -> str:
+    """Short content hash of a static asset for automatic cache-busting."""
+    path = (static_dir or STATIC_DIR) / filename
+    if not path.exists():
+        return "0"
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:10]
+
+
+def render_index_html(static_dir: Path | None = None) -> bytes:
+    """Serve index.html with content-hashed ?v= query strings for style.css and app.js."""
+    base = static_dir or STATIC_DIR
+    html = (base / "index.html").read_text(encoding="utf-8")
+    rendered = _STATIC_ASSET_RE.sub(
+        lambda m: f"/static/{m.group(1)}?v={static_asset_version(m.group(1), base)}",
+        html,
+    )
+    return rendered.encode("utf-8")
 
 
 def make_handler(
@@ -523,7 +546,7 @@ def make_handler(
             if not path.exists():
                 self._send_json({"error": "Not found"}, status=404)
                 return
-            raw = path.read_bytes()
+            raw = render_index_html() if filename == "index.html" else path.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
