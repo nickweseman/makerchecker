@@ -173,6 +173,7 @@ class RunnerEngine:
         self.gh = gh or GitHubClient()
         self.quota_checker = quota_checker
         self.agent_runner = agent_runner
+        self.gui_detector = gui_detector
         self.active_agy_getter = active_agy_getter
         self.agy_restorer = agy_restorer
         self.agy = accounts.AgyLease(active_agy_getter, gui_detector, agy_switcher, agy_restorer)
@@ -539,14 +540,40 @@ class RunnerEngine:
             self._set(refresh, restore_to=None, restore_from=None)
             self._persist(state)
 
+    def _is_logged_in(self, agent: str) -> bool:
+        return is_agy_agent(agent) and (self.active_agy_getter() or "").lower() == agy_email(agent).lower()
+
+    def _gui_block(self, agent: str) -> str:
+        """Why `agent` cannot start because Antigravity is open, or "".
+
+        The runner never switches the agy login while it is open, so only the logged-in one can run.
+        """
+        if not is_agy_agent(agent) or self._is_logged_in(agent):
+            return ""
+        try:
+            gui = self.gui_detector()
+        except Exception:
+            return ""  # unknown; the login switch itself checks again
+        return f"Antigravity is open, so the agy login cannot be switched to {agy_email(agent)}" if gui.running else ""
+
     def _claim_quota(self, state: dict[str, Any], agent: str) -> tuple[str, str]:
-        """Quota for a claim decision: stored figures if at most 15 minutes old, else a new check."""
+        """Quota for a claim decision: stored figures if at most 15 minutes old, else a new check.
+
+        Good figures do not help an account Antigravity blocks, so that is checked before using them.
+        """
         snap = state.setdefault("last_seen_quotas", {}).get(agent)
         age = quota.snapshot_age_seconds(snap)
-        if age is not None and age <= quota.CLAIM_MAX_AGE_SECONDS:
-            return ("ok" if snap["ok"] else "low"), str(snap.get("reset_time") or "")
-        status, detail = self._check_quota(state, agent)
-        if status == "busy" and age is not None and not snap["ok"] and _is_future_iso(snap.get("reset_time")):
+        fresh = age is not None and age <= quota.CLAIM_MAX_AGE_SECONDS
+        if fresh and not snap["ok"]:
+            return "low", str(snap.get("reset_time") or "")
+        blocked = self._gui_block(agent)
+        if blocked:
+            status, detail = "gui", blocked
+        elif fresh:
+            return "ok", str(snap.get("reset_time") or "")
+        else:
+            status, detail = self._check_quota(state, agent)
+        if status in ("busy", "gui") and age is not None and not snap["ok"] and _is_future_iso(snap.get("reset_time")):
             return "low", str(snap["reset_time"])  # cannot recheck now, and it cannot have reset yet
         return status, detail
 
@@ -611,6 +638,8 @@ class RunnerEngine:
     def _quota_note(agent: str, status: str, detail: str) -> str:
         if status == "low":
             return f"{agent} is below its threshold" + (f" (resets {detail})" if detail else "")
+        if status == "gui":
+            return f"{agent} ({detail})"
         return f"{agent} could not be checked ({detail})"
 
     def _rotate(
@@ -692,10 +721,13 @@ class RunnerEngine:
         round-robin swapping applied) whenever that agent's quota check is ok (or busy when it does
         not launch now), even if another account has higher urgency, even if the explicit checker is
         the same model family, and even if the explicit agent is not in `agent_pool`. Only when the
-        explicit agent is ineligible (low, busy when launching now, gui, error, or already taken by
+        explicit agent is ineligible (low, busy or gui when launching now, error, or already taken by
         maker) does it fall back to the remaining `agent_pool` ranked by urgency (checker: other
         model family first, then most urgent; maker: most urgent). Later rounds use the locked pair,
         rotating to the next agy account in pool order on quota failure as before.
+
+        "gui" means Antigravity is open on another agy login. The logged-in account then takes over
+        (first claim: ahead of the urgency order), and the item waits only if that one cannot run.
         """
         hist = self._history(state, hist_key)
         parked = state.setdefault("parked", {}).get(hist_key) or {}
@@ -705,18 +737,20 @@ class RunnerEngine:
             for role in roles:
                 agent = locked[role]
                 status, detail = self._locked_quota(state, agent)
-                if status == "busy" and role != roles[0]:
+                if status in ("busy", "gui") and role != roles[0]:
                     continue  # not launched now; checked again when its own turn comes
                 if status == "busy":
                     return None, detail
-                if status == "gui":
-                    return None, self._park(state, hist_key, item, "gui", detail, assignment=locked)
                 if status == "ok":
                     continue
                 other = locked.get("checker" if role == "maker" else "maker")
                 replacement, wait, wait_kind = self._rotate(config, state, agent, status, detail, str(other or ""))
+                if status == "gui" and not replacement:
+                    return None, self._park(state, hist_key, item, "gui", detail, assignment=locked)
                 if wait:
                     if wait_kind == "gui":
+                        if role != roles[0]:
+                            continue
                         return None, self._park(state, hist_key, item, "gui", wait, assignment=locked)
                     return None, wait
                 if not replacement:
@@ -755,7 +789,7 @@ class RunnerEngine:
 
                 if explicit != taken:
                     status, detail = self._claim_quota(state, explicit)
-                    if status == "ok" or (status == "busy" and not launches_now):
+                    if status == "ok" or (status in ("busy", "gui") and not launches_now):
                         assignment[role] = explicit
                         claim_info[role] = {"mode": "explicit", "explicit": explicit, "reason": None}
                         continue
@@ -773,11 +807,14 @@ class RunnerEngine:
 
                 candidates = [a for a in dict.fromkeys(config.agent_pool) if a != taken and a != explicit]
 
-                def rank(agent: str) -> tuple[bool, float]:
-                    """Fallback ranking: checker prefers another model family than the maker first,
-                    then the most urgent quota; ties and unknown urgency keep pool order."""
+                logged_in = next((a for a in candidates if self._is_logged_in(a)), "") if gui else ""
+
+                def rank(agent: str) -> tuple[bool, bool, float]:
+                    """Fallback ranking: the logged-in agy account if Antigravity blocks the chosen one;
+                    then the checker prefers another model family than the maker; then the most urgent
+                    quota. Ties and unknown urgency keep pool order."""
                     same_family = role == "checker" and agent_family(agent) == agent_family(taken or "")
-                    return same_family, -urgency.rate_of(self._urgency(config, state, agent))
+                    return agent != logged_in, same_family, -urgency.rate_of(self._urgency(config, state, agent))
 
                 results: dict[str, tuple[str, str]] = {}
                 while candidates:
@@ -788,7 +825,7 @@ class RunnerEngine:
                             continue  # its figures were old, and the new ones put another account first
                     status, detail = results[agent]
                     candidates.remove(agent)
-                    if status == "ok" or (status == "busy" and not launches_now):
+                    if status == "ok" or (status in ("busy", "gui") and not launches_now):
                         assignment[role] = agent
                         claim_info[role] = {"mode": "fallback", "explicit": explicit, "reason": fallback_reason}
                         break

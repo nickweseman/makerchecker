@@ -42,6 +42,7 @@ class TestRunnerLoopBugfixes(EngineCase):
         self.assertEqual(self.active, AGY2.split(":")[1])
 
     def test_gui_open_on_non_first_candidate_parks_as_gui_not_quota(self) -> None:
+        self.write_config(agent_pool=["claude", AGY1, AGY2, AGY3])  # grok would simply take over
         self.low["claude"] = quota.QuotaCheckResult("claude", False, reset_time="2099-01-01T00:00:00Z")
         for agy in (AGY1, AGY2, AGY3):
             self.low[agy] = quota.QuotaCheckResult(

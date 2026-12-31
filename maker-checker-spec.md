@@ -469,3 +469,8 @@ Approved changes to this spec after the original design.
   then most urgent; maker: most urgent). The dashboard "Use next" badge stays
   as advisory burn-or-lose info. Reason: `lift_log#7` was claimed by an `agy`
   account after Nick explicitly set `maker=grok`.
+- 2026-12-31 (Nick): while Antigravity is open, an item whose agy account is
+  not the logged-in one runs on the logged-in account instead of waiting, if
+  that account has quota and is not the item's other role. The login is still
+  never switched while Antigravity is open. Reason: items waited for it to be
+  closed although a usable account was already logged in.

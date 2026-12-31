@@ -14,7 +14,7 @@ from unittest import mock
 from runner import __main__ as cli
 from runner import adapters, config, loop, quota, secrets_store, selfupdate
 from runner.github_ops import GitHubClient
-from tests.test_slots import A, AGY1, AGY2, AGY3, NOT_ACQUIRED, SHA, EngineCase, job_json, run_json
+from tests.test_slots import A, B, AGY1, AGY2, AGY3, NOT_ACQUIRED, SHA, EngineCase, job_json, run_json
 
 FAR = "2099-01-01T00:00:00Z"
 
@@ -26,7 +26,7 @@ def check(name: str, conclusion: str | None = "success", run_id: int = 0, app: s
             "details_url": f"https://example.test/o/alpha/actions/runs/{run_id}/job/5" if run_id else "https://example.test/x", **kw}
 
 
-class TestRotation(EngineCase):
+class RotationCase(EngineCase):
     KEY = f"{A}#1"
 
     def low_quota(self, *agents: str) -> None:
@@ -41,6 +41,8 @@ class TestRotation(EngineCase):
         self.held(A)
         return self.tick()
 
+
+class TestRotation(RotationCase):
     def test_fix_round_moves_to_the_next_agy_account_at_once(self) -> None:
         self.low_quota(AGY1)
         st = self.fix_round(AGY1, "claude")
@@ -75,6 +77,88 @@ class TestRotation(EngineCase):
         self.eng.state["last_seen_quotas"][AGY3]["checked_at"] = "2026-01-01T00:00:00Z"
         self.tick()
         self.assertEqual(self.sessions[0][0], AGY3)
+
+
+class TestAntigravityOpen(RotationCase):
+    """Antigravity is open on AGY1's login, so no other agy account can run. AGY1 must take over."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.gui = True
+
+    def fresh(self, *agents: str) -> None:
+        for agent in agents:
+            self.eng._check_quota(self.eng.state, agent)
+        self.quota_calls.clear()
+
+    def test_locked_item_moves_to_the_logged_in_account(self) -> None:
+        for figures in ("fresh", "none"):
+            with self.subTest(figures=figures):
+                if figures == "fresh":
+                    self.fresh(AGY1, AGY2, AGY3)
+                st = self.fix_round(AGY2, "claude")
+                self.assertEqual(self.sessions, [(AGY1, "maker", A)])
+                self.assertEqual(st["item_history"][self.KEY]["locked_assignment"], {"maker": AGY1, "checker": "claude"})
+                self.assertNotIn(self.KEY, st["parked"])
+                self.assertEqual(self.events("account_rotated")[-1]["data"]["previous"], AGY2)
+                self.assertEqual(self.active, AGY1.split(":")[1])  # the login was never switched
+                self.release_all()
+                self.sessions.clear()
+                self.eng = self.make_engine()
+
+    def test_locked_checker_moves_to_the_logged_in_account(self) -> None:
+        self.fresh(AGY2)
+        self.fix_round("claude", AGY2, "needs-checker")
+        self.assertEqual(self.sessions, [(AGY1, "checker", A)])
+
+    def test_waits_if_the_logged_in_account_is_the_other_role_then_starts_once_closed(self) -> None:
+        self.fresh(AGY1, AGY2, AGY3)
+        st = self.fix_round(AGY2, AGY1)
+        self.assertEqual((self.sessions, st["parked"][self.KEY]["kind"]), ([], "gui"))
+        self.assertEqual(self.gh.comments, [])
+        self.gui = False
+        st = self.tick()
+        self.assertEqual(self.sessions, [(AGY2, "maker", A)])
+        self.assertNotIn(self.KEY, st["parked"])
+
+    def test_waits_if_the_logged_in_account_is_low(self) -> None:
+        self.low_quota(AGY1)
+        st = self.fix_round(AGY2, "claude")
+        self.assertEqual((self.sessions, st["parked"][self.KEY]["kind"]), ([], "gui"))
+        self.assertEqual(self.gh.comments, [])
+
+    def test_new_item_with_fresh_figures_uses_the_logged_in_account(self) -> None:
+        self.write_config(maker=AGY2, checker="claude", agent_pool=["grok", "claude", AGY3, AGY2, AGY1])
+        self.fresh(AGY1, AGY2, AGY3)
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.held(A)
+        self.tick()
+        self.assertEqual(self.sessions, [(AGY1, "maker", A)])
+        self.assertEqual(self.events("account_claimed")[0]["data"]["fallback_reasons"], {"maker": "gui"})
+
+    def test_blocked_checker_does_not_hold_up_the_maker_or_lose_its_place(self) -> None:
+        self.write_config(maker="claude", checker=AGY2)
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.held(A)
+        st = self.tick()
+        self.assertEqual(self.sessions, [("claude", "maker", A)])
+        self.assertEqual(st["item_history"][self.KEY]["locked_assignment"], {"maker": "claude", "checker": AGY2})
+
+    def test_low_checker_with_only_blocked_replacements_does_not_hold_up_the_maker(self) -> None:
+        self.low_quota("claude")
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.eng.state["item_history"][self.KEY] = {"locked_assignment": {"maker": AGY1, "checker": "claude"}}
+        self.held(A)
+        self.tick()
+        self.assertEqual(self.sessions, [(AGY1, "maker", A)])
+
+    def test_uses_the_logged_in_account_while_another_session_runs_on_it(self) -> None:
+        self.gh.add(B, 7, "issue", "needs-maker")
+        self.eng.state["item_history"][f"{B}#7"] = {"locked_assignment": {"maker": AGY1, "checker": "claude"}}
+        self.held(B)
+        self.tick()
+        self.fix_round(AGY2, "claude")
+        self.assertEqual(sorted(self.sessions), sorted([(AGY1, "maker", B), (AGY1, "maker", A)]))
 
 
 class TestMergeGate(EngineCase):
