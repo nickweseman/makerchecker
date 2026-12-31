@@ -230,7 +230,7 @@ class GitHubClient:
 
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:
         raw = self._run(
-            ["issue", "view", str(number), "--repo", repo, "--json", "number,title,body,labels,state"]
+            ["issue", "view", str(number), "--repo", repo, "--json", "number,title,body,labels,state,comments"]
         )
         return json.loads(raw)
 

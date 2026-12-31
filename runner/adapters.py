@@ -23,6 +23,7 @@ _BLOCKER_KIND_RE = re.compile(r"^BLOCKER_KIND:\s*(CI_ONLY|CODE)\s*$", re.MULTILI
 _MAKER_STATUS_RE = re.compile(r"^MAKER_STATUS:\s*(READY|CI_PENDING|NEEDS-NICK)$")
 _CI_RUNS_RE = re.compile(r"^CI_RUNS:\s*(.*)$", re.MULTILINE)
 GROK_CHECKER_DISALLOWED_TOOLS = "StrReplace,Write,Delete,EditNotebook"
+MAX_COMMENT_CHARS = 12000  # owner comments per prompt; older ones are left out first
 
 _ARTIFACT_ISSUE_RE = re.compile(
     r"\b(?:downloadable\s+(?:ipa|apk|binary|artifact)|\.ipa\b|\.apk\b|"
@@ -106,6 +107,34 @@ def load_role_prompt(role: str) -> str:
     return (root / filename).read_text(encoding="utf-8")
 
 
+def owner_comments(issue: dict[str, object]) -> str:
+    """The repo owner's comments on an issue, oldest first, as a prompt section; "" if there are none.
+
+    The repos are public, so comments from anyone else are left out: they could carry instructions.
+    The runner's notices and agents' reviews are posted from the owner's account too, and are skipped.
+    """
+    found = []
+    for c in issue.get("comments") or []:
+        body = str(c.get("body") or "").strip()
+        if c.get("authorAssociation") != "OWNER" or not body or body.startswith("Runner"):
+            continue
+        if re.search(r"^(?:VERDICT|MAKER_STATUS):", body, re.MULTILINE):
+            continue
+        found.append(f"**{c.get('createdAt') or 'unknown time'}**\n\n{body}")
+    kept: list[str] = []
+    for text in reversed(found):  # the newest matter most
+        if kept and sum(map(len, kept)) + len(text) > MAX_COMMENT_CHARS:
+            kept.append(f"({len(found) - len(kept)} older comments left out; read them with `gh issue view --comments`)")
+            break
+        kept.append(text)
+    if not kept:
+        return ""
+    return (
+        "These are part of the spec. Where they differ from the issue body or from each other, the newest wins.\n\n"
+        + "\n\n".join(reversed(kept))
+    )
+
+
 def build_maker_prompt(
     repo: str,
     default_branch: str,
@@ -117,6 +146,7 @@ def build_maker_prompt(
     latest_checker_review: str = "",
     conflict_notice: str = "",
     ci_notice: str = "",
+    issue_comments: str = "",
     artifact_deliverable: bool = False,
     tests_gate: bool = False,
 ) -> str:
@@ -143,6 +173,8 @@ def build_maker_prompt(
     if not secrets_store.maker_env():
         parts.append("- **Cloudflare login:** none in this session. Work that needs one ends in `NEEDS-NICK`.")
     parts.append("\n### Issue Body\n\n" + (issue_body.strip() or "(empty)"))
+    if issue_comments:
+        parts.append("\n### Issue Comments from the Owner\n\n" + issue_comments)
     if conflict_notice:
         parts.append("\n### Merge Conflict Notice\n\n" + conflict_notice.strip())
     if ci_notice:
@@ -163,6 +195,7 @@ def build_checker_prompt(
     pr_body: str,
     round_num: int,
     is_conflict_delta: bool = False,
+    issue_comments: str = "",
     artifact_deliverable: bool = False,
     tests_gate: bool = False,
 ) -> str:
@@ -184,8 +217,10 @@ def build_checker_prompt(
             else "YES — downloadable artifact. Build + artifact + inspection + code review is the delivery gate. Report simulator/UI/unit test failures as Known Test Limits, NOT as blockers to APPROVED."
         )
         parts.append(f"- **Artifact Deliverable Gate:** {gate_desc}")
+    parts.append("\n### Linked Issue Body\n\n" + (issue_body.strip() or "(empty)"))
+    if issue_comments:
+        parts.append("\n### Issue Comments from the Owner\n\n" + issue_comments)
     parts.extend([
-        "\n### Linked Issue Body\n\n" + (issue_body.strip() or "(empty)"),
         "\n### Pull Request Body\n\n" + (pr_body.strip() or "(empty)"),
     ])
     return "\n".join(parts) + "\n"
@@ -238,8 +273,12 @@ def build_batch_checker_prompt(
                 else "YES — downloadable artifact. Build + artifact + inspection + code review is the delivery gate. Report simulator/UI/unit test failures as Known Test Limits, NOT as blockers to APPROVED."
             )
             parts.append(f"- **Artifact Deliverable Gate:** {gate_desc}")
+        parts.append(
+            f"\n### Linked Issue #{it['issue_number']} Body\n\n" + (str(it.get("issue_body") or "").strip() or "(empty)")
+        )
+        if it.get("issue_comments"):
+            parts.append(f"\n### Issue #{it['issue_number']} Comments from the Owner\n\n{it['issue_comments']}")
         parts.extend([
-            f"\n### Linked Issue #{it['issue_number']} Body\n\n" + (str(it.get("issue_body") or "").strip() or "(empty)"),
             f"\n### Pull Request #{it['pr_number']} Body\n\n" + (str(it.get("pr_body") or "").strip() or "(empty)"),
         ])
     return "\n".join(parts) + "\n"

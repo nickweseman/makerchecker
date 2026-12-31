@@ -1177,7 +1177,7 @@ class RunnerEngine:
         if preserved:
             self._log(state, "worktree_preserved", f"Moved unsaved work of {hist_key} aside to {preserved}")
 
-        issue_data = self.gh.get_issue(item.repo, issue_number) if is_pr else {"title": item.title, "body": item.body}
+        issue_data = self.gh.get_issue(item.repo, issue_number)
         issue_title = str(issue_data.get("title", item.title))
         issue_body = str(issue_data.get("body", item.body))
         is_artifact, tests_gate = self._resolve_artifact_mode(hist, item.repo, issue_title, issue_body, item.labels)
@@ -1194,6 +1194,7 @@ class RunnerEngine:
             issue_number=issue_number,
             issue_title=issue_title,
             issue_body=issue_body,
+            issue_comments=adapters.owner_comments(issue_data),
             round_num=entry["round"],
             pr_number=entry["pr_number"],
             latest_checker_review=latest_review_comment(pr_data.get("comments") or []) if is_pr else "",
@@ -1538,6 +1539,7 @@ class RunnerEngine:
                     gating_reports.append(
                         ci.RunReport(r.run_id, r.name, r.url, r.attempt, r.workflow_id, out, build_problems, "build", build_jobs)
                     )
+            gating_reports += self._uncompiled_tests(state, watch, reports)
         else:
             gating_reports = reports
 
@@ -1582,6 +1584,30 @@ class RunnerEngine:
         if artifact_only and lanes["test"]["status"] not in ("green", "none"):
             test_note = f" (non-blocking test status: {lanes['test']['status']})"
         return self._ci_green(state, key, watch, gating_reports, test_note=test_note)
+
+    def _uncompiled_tests(
+        self, state: dict[str, Any], watch: dict[str, Any], reports: list[ci.RunReport]
+    ) -> list[ci.RunReport]:
+        """Test jobs that failed because the code does not compile. Those go back to the maker at once,
+        even when test failures do not block delivery. Each job's log is read only once."""
+        checked = list(watch.get("compile_checked") or [])
+        out = []
+        for r in reports:
+            if r.lane == "build":
+                continue
+            problems = [
+                p for p in r.problems
+                if p.kind == "real" and p.job_id and p.job_id not in checked
+                and ci.classify_job_lane(p.name, r.name) == "test"
+            ]
+            broken = [p for p in problems if ci.is_compile_failure(self.gh, watch["repo"], p.job_id)]
+            checked += [p.job_id for p in problems if p not in broken]
+            if broken:
+                out.append(ci.RunReport(r.run_id, r.name, r.url, r.attempt, r.workflow_id, "real", broken, "test"))
+        if checked != (watch.get("compile_checked") or []):
+            self._set(watch, compile_checked=checked)
+            self._persist(state)
+        return out
 
     def _rerun_for_capacity(self, state: dict[str, Any], key: str, watch: dict[str, Any], report: ci.RunReport) -> bool:
         """Re-run only the jobs GitHub never started, up to the cap. True if escalated instead."""
@@ -2118,6 +2144,7 @@ class RunnerEngine:
                 "issue_number": linked_issue or item.number,
                 "issue_title": issue_title,
                 "issue_body": issue_body,
+                "issue_comments": adapters.owner_comments(issue_data),
                 "branch": head_branch,
                 "head_sha": reviewed_sha,
                 "worktree": str(cwd),
@@ -2300,6 +2327,7 @@ class RunnerEngine:
             issue_number=linked_issue or item.number,
             issue_title=issue_title,
             issue_body=issue_body,
+            issue_comments=adapters.owner_comments(issue_data),
             pr_number=item.number,
             pr_title=str(pr_data.get("title", item.title)),
             pr_body=str(pr_data.get("body", item.body)),

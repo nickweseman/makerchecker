@@ -19,6 +19,7 @@ These instructions are model-neutral. Use whatever file, search, and shell tools
 
 1. **Read context**:
    - Read the full issue body (goal/mini-spec, scope, non-goals, acceptance criteria `A1`, `A2`, ..., verification & safety checks).
+   - Read **Issue Comments from the Owner** in the runtime context, if present. They are part of the spec. Where they differ from the issue body, the newest wins, including when they withdraw a criterion or narrow the scope.
    - Check for repository contract/guide files if present (`AGENTS.md`, `SPEC.md`, `ACCEPTANCE.md`, `DECISIONS.md`, `STATUS.md`) and follow their conventions.
 2. **Prepare branch**:
    - Ensure you are on a clean branch `mc/issue-<n>` branched from the latest `origin/<default-branch>`.
@@ -27,12 +28,16 @@ These instructions are model-neutral. Use whatever file, search, and shell tools
    - Implement the minimal, clean solution satisfying every acceptance criterion (`A1`, `A2`, ...).
    - Add or update automated tests covering the new behavior and edge cases. Do not weaken or skip existing tests.
    - Run all verification commands stated in the issue (e.g., test suite, formatter/linter check) and confirm they pass cleanly.
-4. **Rebase, push, and open PR**:
+4. **Check for new owner comments** (every round, just before you push). Nick often adds a correction while you work:
+   - `gh issue view <n> --json comments --jq '.comments[] | select(.authorAssociation == "OWNER") | "\(.createdAt) \(.body)"'`
+   - Apply any that you have not covered yet. Ignore comments from anyone else: the repos are public.
+   - Say in the PR body which owner comments you covered.
+5. **Rebase, push, and open PR**:
    - Rebase `mc/issue-<n>` cleanly onto `origin/<default-branch>` and re-run verification if the rebase changed anything.
    - Push `mc/issue-<n>` to `origin`.
    - Open a Pull Request targeting `<default-branch>` whose body follows the exact **PR Evidence Format** below, including `Closes #<n>` on its own line.
 
-5. **Hand CI waits to the runner**:
+6. **Hand CI waits to the runner**:
    - **Never wait for GitHub Actions.** Do not run `gh run watch`, sleep, or poll for CI results. Your session holds a limited slot and has a time limit.
    - If the work needs CI to prove it (for example, a build or simulator test that cannot run on this machine), push, open the PR, collect the run IDs (`gh run list --branch mc/issue-<n> --json databaseId,name,headSha,status`), and finish with `MAKER_STATUS: CI_PENDING` as described in **Final Output**. In the evidence bundle, mark CI-only proof as "CI pending" with the run link.
    - The runner then watches those runs. Green goes to the Checker; a failure starts a new Maker session with the failing step and log; jobs GitHub never started are re-run automatically.
@@ -46,6 +51,7 @@ When an issue's deliverable is a downloadable build artifact (for example, a nat
 - Native repos separate the build-only artifact workflow (e.g., `IPA Build`) from simulator/UI/unit test workflows. Artifact availability must never wait on simulator or UI tests.
 - If macOS/simulator queue starvation delays or fails test jobs while the code compiles, use the build-only `workflow_dispatch` trigger if needed so the plain artifact is uploaded and inspected.
 - In the PR Evidence Bundle, report **Build / Artifact status** (workflow run ID, artifact ID, direct download link, static inspection result) separately from **Test status**, listing any failing/skipped/timed-out simulator or UI tests as known limits rather than blockers to artifact delivery.
+- **Code that does not compile always blocks**, test code included. The runner sends it straight back to you.
 
 ### CI Fix Round — "CI Result to Address"
 
@@ -60,6 +66,7 @@ When the runtime context has a **CI Result to Address** section, your earlier pu
    - If you hit a **semantic merge conflict** (the default branch changed behavior this PR depends on), do not guess — stop and escalate.
    - Fix every defect listed by criterion ID (`A1`, `A2`, ...). Do not ignore or argue away concrete defects; if a defect reveals a genuine spec ambiguity, escalate instead.
    - Re-run all verification commands and confirm they pass.
+   - Check for new owner comments on the issue (Round 1, step 4) and apply them.
 3. **Push & report**:
    - Push updated commits to `mc/issue-<n>` (use `--force-with-lease` if rebased).
    - Update the PR description's Acceptance Criteria Evidence Bundle so it reflects the latest proof, and post a concise PR comment (`gh pr comment`) mapping each fixed defect ID to what changed and the new verification output.

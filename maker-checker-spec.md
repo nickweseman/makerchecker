@@ -474,3 +474,10 @@ Approved changes to this spec after the original design.
   that account has quota and is not the item's other role. The login is still
   never switched while Antigravity is open. Reason: items waited for it to be
   closed although a usable account was already logged in.
+- 2026-12-31 (Nick): the repo owner's issue comments are part of the spec that
+  makers and checkers get; the newest wins over the issue body, and comments
+  from anyone else are left out. Reason: makers built from issue bodies that
+  Nick had already corrected in comments.
+- 2026-12-31 (Nick): code that does not compile, test code included, goes
+  straight back to the maker without a checker review, even where failing
+  tests do not block delivery. Reason: a checker round was spent on it.

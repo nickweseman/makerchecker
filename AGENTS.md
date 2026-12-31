@@ -5,13 +5,21 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-31)
 
-- **Items no longer wait for Antigravity to close if the logged-in agy account can run them (approved by Nick 2026-12-31): PUSHED TO `master`.** The runner loads it by itself at the next moment with no session running; `runner_started` in `runner.jsonl` shows the commit.
+- **Owner comments reach the agents, and code that does not compile skips the checker (approved by Nick 2026-12-31): PUSHED TO `master`.** The runner loads it at its next moment with no session running.
+  - Why: in a review of 9 `lift_log_native` PRs, makers had missed Nick's issue comments on 3 of them, because the prompt held only the issue body. PR 28 used a checker round on tests that did not compile.
+  - **Comments (`owner_comments` in `runner/adapters.py`):** maker, checker and batch checker prompts include the repo owner's issue comments; the newest wins over the issue body. Anyone else's are left out, because the repos are public. `MAKER.md` has makers look for new ones just before each push.
+  - **Limit:** agents post from the owner's account too. Runner notices and reviews are filtered out by their text, but a maker's own escalation comment on an issue would be read as the owner's.
+  - **Compile errors (`compile_excerpt` in `runner/ci.py`, `_uncompiled_tests` in `runner/loop.py`):** where failing tests do not block (app builds), a test job whose log shows a compiler error now goes back to the maker at once and also blocks the merge. It counts as a CI failure, not a defect round, unless the PR was already approved. Recognized: Swift, C and TypeScript error formats. An unreadable log does not block.
+  - A checker session already running is not stopped, so a compile error found meanwhile is acted on when it ends.
+  - Log excerpts now start at the compiler error and cut very long lines; before, PR 28's excerpt showed only compiler flags.
+  - **Verified:** 197/197 tests; run read-only on real data, the merge gate blocks PR 28's broken commit and still passes PR 29's, whose simulator tests failed. **Not verified:** a live round.
+- **Items no longer wait for Antigravity to close if the logged-in agy account can run them (approved by Nick 2026-12-31, `aae2e25`): LIVE on the laptop since 2026-12-31 12:48 Central.**
   - Why: the login is never switched while Antigravity is open, so an item locked to another agy account waited even when the logged-in one had quota. A new item did the same if its chosen account had good figures under 15 minutes old.
   - Now (`_gui_block`, `_claim_quota`, `_claim_assignment` in `runner/loop.py`): a blocked account counts as `gui` before its stored figures are used. A locked item moves to the logged-in account for good (`account_rotated`). A new item tries the logged-in account first, then the usual fallback order.
   - It still waits if the logged-in account is low, is the item's other role, or is not in `agent_pool`.
   - A role that does not launch yet no longer blocks: a maker starts even if its checker is blocked by Antigravity, and the checker is settled at its own turn.
   - **Trade-off Nick accepted:** background work uses the quota of the account he is using in Antigravity, down to the usual minimums.
-  - **Verified:** 189/189 tests; 7 of the new checks fail on the old code. **Not verified:** a live takeover with Antigravity open.
+  - **Verified:** by tests; 7 of the new checks fail on the old code. **Not verified:** a live takeover with Antigravity open.
 - **Self-update no longer waits for an empty queue (2026-12-31, `4bd0b25`): LIVE on the laptop since 2026-12-31 12:16 Central (restarted by hand).**
   - Why: `f99d74a` was pushed at 11:43 Central to clear a checker backlog, but the runner stayed on `88ad3b6` because the old rule needed an empty queue and no CI watch. It had to be restarted by hand at 11:58.
   - Now the check runs before each poll and only needs no session running (`update_if_idle`, `run_forever` in `runner/loop.py`). It has to come before the poll, because the poll fills the free slots from the queue.
@@ -343,6 +351,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - **`maker-deploy` cannot read Workers logs or KV, or edit DNS.** An item that needs those (`index#3` A5 may) ends in `needs-nick` unless a synthetic test is accepted.
 - **Waiting on Nick:** a warranty test capture (proves the confirmation email), and whether to use a D1-only token for the three Pages apps (see "Maker Cloudflare login").
 - **Confirm escalation email arrival:** Cloudflare accepted the 2026-12-30 sends (`escalation_email_sent`). Call it working only when Nick says they are in the inbox.
+- **Watch for the first live compile-error return** (since 2026-12-31): `ci_failed` on an app PR whose failing job is a test job, with the compiler error in the comment.
 - **Watch for the first live takeover with Antigravity open** (since 2026-12-31): `account_rotated` or `account_claimed` naming Antigravity or `gui`, followed by a session on the logged-in account.
 
 0. **Watch the new runner's first real CI work** (live since 2026-12-30; parallel sessions are proven): the first `CI_PENDING` item and the first automatic CI re-run.

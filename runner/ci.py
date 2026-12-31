@@ -14,6 +14,13 @@ LOG_EXCERPT_CHARS = 3500
 _OK_CONCLUSIONS = {"success", "skipped", "neutral"}
 _FAILED_STEP_CONCLUSIONS = {"failure", "timed_out"}
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+LOG_LINE_CHARS = 400  # one Swift compile command can fill a whole excerpt by itself
+# Compiler diagnostics only. A failed XCTest prints "File.swift:12: error:" (no column), and Swift Testing no "error:".
+_COMPILE_ERROR_RE = re.compile(
+    r"^\S.*:\d+:\d+: (?:fatal )?error: "
+    r"|^error: (?:SwiftCompile|SwiftEmitModule|CompileSwift)\b.*? failed\b"
+    r"|^\S+\(\d+,\d+\): error TS\d+: "
+)
 _LOG_TS_RE = re.compile(r"^\ufeff?\d{4}-\d{2}-\d{2}T[\d:.]+Z ?")
 
 _BUILD_WORKFLOW_RE = re.compile(
@@ -299,7 +306,7 @@ def evaluate_checks(gh: Any, repo: str, sha: str, *, artifact_only: bool = False
     Jobs of a workflow run that a newer run of the same workflow and event replaced are ignored.
     When `artifact_only=True` (downloadable artifact deliverable without test gating), only
     build/artifact/inspection check runs gate the merge; test check runs are summarized in
-    `non_blocking_tests`.
+    `non_blocking_tests`. A test job whose code does not compile still blocks.
     """
     checks = gh.list_check_runs(repo, sha)
     if not checks:
@@ -328,7 +335,12 @@ def evaluate_checks(gh: Any, repo: str, sha: str, *, artifact_only: bool = False
         build_checks = [c for c in checks if classify_job_lane(str(c.get("name") or "")) == "build"]
         test_checks = [c for c in checks if classify_job_lane(str(c.get("name") or "")) != "build"]
         if build_checks:
-            checks = build_checks
+            uncompiled = [
+                c for c in test_checks
+                if c.get("conclusion") == "failure" and _actions_run_id(c) and is_compile_failure(gh, repo, int(c["id"]))
+            ]
+            checks = build_checks + uncompiled
+            test_checks = [c for c in test_checks if c not in uncompiled]
             bad_or_waiting_tests = [
                 c for c in test_checks
                 if c.get("status") != "completed" or c.get("conclusion") not in _OK_CONCLUSIONS
@@ -380,12 +392,37 @@ def evaluate_checks(gh: Any, repo: str, sha: str, *, artifact_only: bool = False
     return GateResult(next(k for k in ("real", "other", "superseded", "capacity") if k in kinds), names(bad), reports)
 
 
+def _log_lines(raw_log: str) -> list[str]:
+    return [_LOG_TS_RE.sub("", _ANSI_RE.sub("", line)).rstrip() for line in raw_log.splitlines()]
+
+
+def _clip(line: str) -> str:
+    return line if len(line) <= LOG_LINE_CHARS else line[:LOG_LINE_CHARS] + " [...]"
+
+
+def compile_excerpt(raw_log: str) -> str:
+    """The log from the first compiler error on, or "" if the code compiled."""
+    lines = _log_lines(raw_log)
+    first = next((i for i, line in enumerate(lines) if _COMPILE_ERROR_RE.match(line)), None)
+    if first is None:
+        return ""
+    excerpt = "\n".join(_clip(line) for line in lines[first : first + LOG_CONTEXT_LINES])
+    return excerpt[:LOG_EXCERPT_CHARS].replace("~~~~", "~ ~ ~ ~")
+
+
+def is_compile_failure(gh: Any, repo: str, job_id: int) -> bool:
+    try:
+        return bool(compile_excerpt(gh.get_job_log(repo, job_id)))
+    except Exception:
+        return False  # log unavailable: treated like any other test failure
+
+
 def log_excerpt(raw_log: str) -> str:
     """The lines leading up to the last failing command (GitHub marks each failure with ##[error])."""
-    lines = [_LOG_TS_RE.sub("", _ANSI_RE.sub("", line)).rstrip() for line in raw_log.splitlines()]
+    lines = _log_lines(raw_log)
     errors = [i for i, line in enumerate(lines) if line.startswith("##[error]")]
     end = errors[-1] + 1 if errors else len(lines)
-    excerpt = "\n".join(lines[max(0, end - LOG_CONTEXT_LINES) : end])
+    excerpt = "\n".join(_clip(line) for line in lines[max(0, end - LOG_CONTEXT_LINES) : end])
     return excerpt[-LOG_EXCERPT_CHARS:].replace("~~~~", "~ ~ ~ ~")
 
 
@@ -403,7 +440,8 @@ def describe_failures(gh: Any, repo: str, reports: list[RunReport]) -> str:
                 line += f" ([details]({p.url or report.url}))"
             if p.kind == "real" and p.job_id and len([x for x in parts if "~~~~" in x]) < MAX_EXCERPTS:
                 try:
-                    excerpt = log_excerpt(gh.get_job_log(repo, p.job_id))
+                    raw = gh.get_job_log(repo, p.job_id)
+                    excerpt = compile_excerpt(raw) or log_excerpt(raw)
                 except Exception as exc:
                     excerpt = f"(log unavailable: {exc})"
                 line += f"\n\n~~~~text\n{excerpt}\n~~~~\n"

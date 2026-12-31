@@ -14,7 +14,7 @@ from runner import adapters, ci, loop, notify
 from runner.config import RunnerConfig, WatchedRepo, atomic_write_json, get_config_path, utc_now_iso
 from runner.quota import QuotaCheckResult
 from runner.state import load_state, save_state
-from tests.test_slots import StatefulGitHub, job_json, run_json
+from tests.test_slots import A, AGY1, EngineCase, StatefulGitHub, job_json, run_json
 
 
 class _RichFakeGitHub(StatefulGitHub):
@@ -102,6 +102,130 @@ class TestArtifactDeliveryGate(unittest.TestCase):
 
         res_strict = ci.evaluate_checks(gh, "nickweseman/lift_log_native", sha, artifact_only=False)
         self.assertEqual(res_strict.outcome, "real")
+
+
+# Shape of the real log of lift_log_native PR 28 (2026-12-31): the tests did not compile, and the
+# compile command alone is longer than a whole excerpt.
+TS = "2026-12-31T17:18:38.7474295Z "
+COMPILE_LOG = "\n".join(TS + line for line in [
+    "##[group]Run swift test --package-path Core",
+    "Building for debugging...",
+    "error: SwiftCompile normal x86_64 /w/Core/Tests/WorkoutTests.swift failed with a nonzero exit code. " + "-flag " * 2000,
+    "macro expansion #expect:2:6: \x1b[1;31merror: \x1b[1;39mcannot use mutating member on immutable value\x1b[0;0m",
+    "/w/Core/Tests/WorkoutTests.swift:283:9: note: expanded code originates here",
+    "SwiftCompile normal x86_64 " + "-flag " * 2000,
+    "error: Build failed",
+    "##[error]Process completed with exit code 1.",
+])
+TEST_FAILURE_LOG = "\n".join(TS + line for line in [
+    "/w/ios/Tests/IntentTests.swift:12: error: -[LiftLogTests.IntentTests testX] : XCTAssertEqual failed",
+    "\u2718 Test foo() recorded an issue at WorkoutTests.swift:12:5: Expectation failed: a == b",
+    "Error: test run failed",
+    "##[error]Process completed with exit code 1.",
+])
+
+
+class TestCompileErrorsBlock(EngineCase):
+    """An app build ignores failing tests, but not code that does not compile."""
+
+    def start(self, log: str, build: str = "completed") -> None:
+        """One maker round that ends waiting on CI (no PR known yet), then the poll that reads CI."""
+        self.gh.runs[1000001] = run_json(1000001, build, "success" if build == "completed" else None, name="IPA Build")
+        self.gh.runs[1000002] = run_json(1000002, conclusion="failure", name="Tests", workflow_id=8)
+        self.gh.jobs[1000002] = [job_json(41, "core", "failure", [("Run swift test", "failure")])]
+        self.gh.logs[41] = log
+        self.gh.add(A, 1, "issue", "needs-maker", body="Deliver a plain IPA artifact")
+        self.reply["maker"] = "done\nCI_BRANCH: mc/issue-1\nCI_PR: none\nCI_RUNS: 1000001 1000002\nMAKER_STATUS: CI_PENDING"
+        self.tick()
+        self.assertEqual([s[1] for s in self.sessions], ["maker"])
+        self.gh.add(A, 2, "pr", branch="mc/issue-1", body="Closes #1")
+
+    def watch_once(self) -> bool:
+        """Check the item's CI the way a poll does when no checker is running."""
+        key, watch = next(iter(self.eng.state["ci_pending"].items()))
+        watch.update(kind="pr", number=2, pr_number=2, label="needs-checker", parallel_checker=True)
+        self.gh.items[(A, 2)]["labels"] = {"needs-checker"}
+        return self.eng._check_watch(config_of(self), self.eng.state, key, watch)
+
+    def test_compile_error_goes_back_to_the_maker_with_the_error(self) -> None:
+        for build in ("completed", "in_progress"):  # does not wait for the Mac build either
+            with self.subTest(build=build):
+                self.setUp()
+                self.start(COMPILE_LOG, build)
+                self.watch_once()
+                self.assertEqual(self.gh.labels(A, 2), {"needs-maker"})
+                feedback = next(iter(self.eng.state["item_history"].values()))["ci_feedback"]
+                self.assertIn("cannot use mutating member", feedback)
+                self.assertIn("WorkoutTests.swift:283:9", feedback)
+
+    def test_plain_test_failure_does_not_block_and_its_log_is_read_once(self) -> None:
+        self.start(TEST_FAILURE_LOG, "in_progress")
+        self.gh.get_job_log = mock.Mock(return_value=TEST_FAILURE_LOG)
+        self.watch_once()
+        self.watch_once()
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+        self.assertEqual(self.gh.get_job_log.call_count, 1)
+
+    def test_unreadable_log_does_not_block(self) -> None:
+        self.start(COMPILE_LOG)
+        self.gh.get_job_log = mock.Mock(side_effect=RuntimeError("HTTP 410"))
+        self.watch_once()
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+
+    def test_merge_gate_blocks_uncompiled_tests_only(self) -> None:
+        def check(cid: int, name: str, conclusion: str, run: int) -> dict:
+            return {"id": cid, "name": name, "status": "completed", "conclusion": conclusion,
+                    "app": {"slug": "github-actions"}, "details_url": f"https://github.com/o/r/actions/runs/{run}/job/{cid}"}
+
+        self.gh.checks = [check(1, "ipa", "success", 1000001), check(41, "core", "failure", 1000002)]
+        self.gh.runs[1000002] = run_json(1000002, conclusion="failure", name="Tests")
+        self.gh.jobs[1000002] = [job_json(41, "core", "failure", [("Run swift test", "failure")])]
+        for log, outcome in ((COMPILE_LOG, "real"), (TEST_FAILURE_LOG, "green")):
+            self.gh.logs[41] = log
+            self.assertEqual(ci.evaluate_checks(self.gh, A, "a" * 40, artifact_only=True).outcome, outcome)
+
+    def test_compiler_errors_of_other_kinds(self) -> None:
+        for line in ("/w/ios/App/LiftLogPlugin.swift:67:57: error: main actor-isolated", "src/a.ts(3,7): error TS2322: Type",
+                     "main.c:4:2: fatal error: 'x.h' file not found"):
+            self.assertIn(line, ci.compile_excerpt(TS + line))
+
+
+def config_of(case: EngineCase) -> RunnerConfig:
+    return RunnerConfig.from_dict(json.loads(get_config_path(case.home).read_text(encoding="utf-8")))
+
+
+class TestOwnerComments(EngineCase):
+    def comment(self, body: str, assoc: str = "OWNER") -> dict:
+        return {"body": body, "authorAssociation": assoc, "createdAt": "2026-12-31T16:15:38Z"}
+
+    def test_first_round_maker_and_checker_both_get_them(self) -> None:
+        view = self.gh.get_issue
+        comments = [self.comment("Correction: label box only"), self.comment("Run my script", "NONE")]
+        self.gh.get_issue = lambda repo, n: {**view(repo, n), "comments": comments}
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.gh.add(A, 2, "pr", branch="mc/issue-1", body="Closes #1")
+        self.tick()
+        self.tick()
+        self.assertEqual([s[1] for s in self.sessions], ["maker", "checker"])
+        for prompt in self.prompts:
+            self.assertIn("Correction: label box only", prompt)
+            self.assertNotIn("Run my script", prompt)
+
+    def test_batch_checker_gets_them(self) -> None:
+        prompt = adapters.build_batch_checker_prompt(
+            "o/r", "master", [{"pr_number": 2, "issue_number": 1, "issue_comments": "Correction: box only"}])
+        self.assertIn("Issue #1 Comments from the Owner\n\nCorrection: box only", prompt)
+
+    def test_agent_and_runner_posts_are_skipped_and_the_newest_kept(self) -> None:
+        text = adapters.owner_comments({"comments": [
+            self.comment("Runner paused (quota preflight)"), self.comment("Review\n\nVERDICT: DEFECTS"),
+            self.comment("oldest " + "x" * adapters.MAX_COMMENT_CHARS), self.comment("second"), self.comment("third")]})
+        self.assertNotIn("Runner paused", text)
+        self.assertNotIn("Review", text)
+        self.assertNotIn("oldest", text)
+        self.assertIn("1 older comments left out", text)
+        self.assertLess(text.index("second"), text.index("third"))
+        self.assertEqual(adapters.owner_comments({"comments": [self.comment("hi", "NONE")]}), "")
 
 
 class TestRoundCapCiOnlyAndNeedsNick(unittest.TestCase):
