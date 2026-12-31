@@ -5,19 +5,20 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-31)
 
-- **Five changes against stuck, lost and needlessly escalated items (approved by Nick 2026-12-31): PUSHED TO `master`.** The runner loads them at its next moment with no session running. How they work: "Upkeep" below.
+- **Five changes against stuck, lost and needlessly escalated items (approved by Nick 2026-12-31): LIVE on the laptop.** How they work: "Upkeep" below.
   - Why: a review with nine simulated failures found that one network drop or one failed session could end in `needs-nick`, that an item without a label was never seen again, and that nothing looked at `master` after a merge.
   - **Verified:** 251/251 tests (with 12/12 page checks), the dashboard with made-up data in the built-in Chromium (desktop and phone width), and the lost-item check read-only on all 21 watched repos: it would have changed nothing and listed one item, `lift_log_native` PR 5.
-  - **Not verified:** a live second opinion, a live retry, a live after-merge failure, and any of the new emails.
-- **Merge conflicts and unfinished builds no longer use up review rounds (approved by Nick 2026-12-31): PUSHED TO `master`.** The runner loads it at its next moment with no session running.
+  - Live since 2026-12-31 13:27 Central (`902be5f`; the dashboard was restarted by hand right after). Seen working on `lift_log_native`: PR 30's merge was verified on `master`, and PR 5 (issue closed) is under "Needs a look".
+  - **Not verified:** a live second opinion, retry, saved result, label repair or after-merge failure, any of the new emails, and the page in Edge.
+- **Merge conflicts and unfinished builds no longer use up review rounds (approved by Nick 2026-12-31): LIVE on the laptop.**
   - Why: `lift_log_native` PR 18 went to `needs-nick` at the 3-round limit although round 3 found no bug in it: PR 17 had merged first and conflicted, and its IPA build was still queued.
   - **Before a review (`_not_reviewable` in `runner/loop.py`):** a `needs-checker` PR that GitHub reports as conflicting goes straight back to the maker, with no checker session and no round used. Once per commit, 5 times per item at most (`MAX_CONFLICT_RETURNS`); after that it is reviewed anyway. If GitHub does not know yet, the PR waits one poll.
   - **After a review (`_apply_checker_verdict`):** `BLOCKER_KIND: CONFLICT` (new) or `CI_ONLY` means the round is not counted, 3 times per item at most (`MAX_UNCOUNTED_ROUNDS`). This replaces the earlier automatic +1 round at the cap. After that, rounds count again, and the cap leads to `ci-blocked` (CI only) or `needs-nick`.
   - If that CI is still running on the reviewed commit, the PR stays with the checker, and the next review starts when CI ends. No maker session is started for it.
   - `MAKER.md` and `CHECKER.md`: a conflict that needs both features combined is the maker's job. Only two issues that contradict each other go to Nick.
   - **Limit:** a review that finds a real defect as well as a conflict still counts.
-  - **Verified:** 204/204 tests. **Not verified:** a live conflict return.
-- **Owner comments reach the agents, and code that does not compile skips the checker (approved by Nick 2026-12-31): PUSHED TO `master`.** The runner loads it at its next moment with no session running.
+  - **Verified:** 204/204 tests. **Seen live 2026-12-31 13:30 Central:** `lift_log_native` PR 18 went back to its maker for a conflict with no review used. **Not verified:** a review round that is not counted.
+- **Owner comments reach the agents, and code that does not compile skips the checker (approved by Nick 2026-12-31): LIVE on the laptop.**
   - Why: in a review of 9 `lift_log_native` PRs, makers had missed Nick's issue comments on 3 of them, because the prompt held only the issue body. PR 28 used a checker round on tests that did not compile.
   - **Comments (`owner_comments` in `runner/adapters.py`):** maker, checker and batch checker prompts include the repo owner's issue comments; the newest wins over the issue body. Anyone else's are left out, because the repos are public. `MAKER.md` has makers look for new ones just before each push.
   - **Limit:** agents post from the owner's account too. Runner notices and reviews are filtered out by their text, but a maker's own escalation comment on an issue would be read as the owner's.
@@ -381,8 +382,8 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - **`maker-deploy` cannot read Workers logs or KV, or edit DNS.** An item that needs those (`index#3` A5 may) ends in `needs-nick` unless a synthetic test is accepted.
 - **Waiting on Nick:** a warranty test capture (proves the confirmation email), and whether to use a D1-only token for the three Pages apps (see "Maker Cloudflare login").
 - **Confirm escalation email arrival:** Cloudflare accepted the 2026-12-30 sends (`escalation_email_sent`). Call it working only when Nick says they are in the inbox.
-- **Watch the first live upkeep events** (since 2026-12-31) in `runner.jsonl`: `result_reused`, `audit_repaired`, `merge_verified`, and a `triage` slot. `lift_log_native` PR 5 (its issue is closed) should be under "Needs a look"; Nick closes or keeps it.
-- **Watch for the first live conflict return** (since 2026-12-31): `conflict_returned` or `round_not_counted` in `runner.jsonl`. `lift_log_native` PR 18 was sent back to its maker on 2026-12-31 with 2 extra rounds; PRs 27-30 conflicted with `master` then too.
+- **Watch the first live upkeep events** (since 2026-12-31) in `runner.jsonl`: `result_reused`, `audit_repaired`, and a `triage` slot. `lift_log_native` PR 5 is under "Needs a look" because its issue is closed: Nick closes it or reopens the issue.
+- **At wrap-up (2026-12-31 13:36 Central)** `lift_log_native` had PR 27 with a maker, PRs 18 and 29 queued for one, and PR 26 approved and waiting to merge. Nothing was in `needs-nick`.
 - **Watch for the first live compile-error return** (since 2026-12-31): `ci_failed` on an app PR whose failing job is a test job, with the compiler error in the comment.
 - **Watch for the first live takeover with Antigravity open** (since 2026-12-31): `account_rotated` or `account_claimed` naming Antigravity or `gui`, followed by a session on the logged-in account.
 
