@@ -151,8 +151,11 @@ class EngineCase(unittest.TestCase):
         self.prompts: list[str] = []
         self.reply = {"maker": "MAKER_STATUS: READY", "checker": "VERDICT: APPROVED"}
         self.hold: dict[str, threading.Event] = {}  # repo -> its agent blocks until set
+        self.hold_roles: dict[tuple[str, str], threading.Event] = {}  # (repo, role) -> blocks until set
         self.running: dict[str, int] = {}
         self.max_running: dict[str, int] = {}
+        self.writers_running: dict[str, int] = {}
+        self.max_writers_running: dict[str, int] = {}
         self.max_total = 0
         self.lock = threading.Lock()
         self.low: dict[str, quota.QuotaCheckResult] = {}
@@ -173,6 +176,8 @@ class EngineCase(unittest.TestCase):
 
     def release_all(self) -> None:
         for e in self.hold.values():
+            e.set()
+        for e in self.hold_roles.values():
             e.set()
         self.eng.wait_for_slots()
 
@@ -203,12 +208,19 @@ class EngineCase(unittest.TestCase):
             self.prompts.append(prompt)
             self.running[repo] = self.running.get(repo, 0) + 1
             self.max_running[repo] = max(self.max_running.get(repo, 0), self.running[repo])
+            if role != "checker":
+                self.writers_running[repo] = self.writers_running.get(repo, 0) + 1
+                self.max_writers_running[repo] = max(self.max_writers_running.get(repo, 0), self.writers_running[repo])
             self.max_total = max(self.max_total, sum(self.running.values()))
         on_pid(os.getpid())
-        if repo in self.hold:
+        if (repo, role) in self.hold_roles:
+            self.hold_roles[(repo, role)].wait(10)
+        elif repo in self.hold:
             self.hold[repo].wait(10)
         with self.lock:
             self.running[repo] -= 1
+            if role != "checker":
+                self.writers_running[repo] -= 1
         return adapters.AgentRunResult(True, agent, role, self.reply[role], 0)
 
     def make_engine(self) -> loop.RunnerEngine:
@@ -228,8 +240,15 @@ class EngineCase(unittest.TestCase):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             with self.eng._lock:
-                blocked = [e for e in self.eng.state["slots"].values()
-                           if e["repo"] in self.hold and not self.hold[e["repo"]].is_set() and e.get("pid")]
+                blocked = [
+                    e
+                    for e in self.eng.state["slots"].values()
+                    if e.get("pid")
+                    and (
+                        ((e["repo"], e["role"]) in self.hold_roles and not self.hold_roles[(e["repo"], e["role"])].is_set())
+                        or (e["repo"] in self.hold and not self.hold[e["repo"]].is_set())
+                    )
+                ]
                 busy = len(self.eng._threads) - len(blocked)
             if not busy:
                 return
@@ -239,6 +258,11 @@ class EngineCase(unittest.TestCase):
     def held(self, *repos: str) -> None:
         for r in repos:
             self.hold[r] = threading.Event()
+
+    def held_role(self, repo: str, role: str) -> threading.Event:
+        ev = threading.Event()
+        self.hold_roles[(repo, role)] = ev
+        return ev
 
     def events(self, name: str) -> list[dict]:
         return [e for e in self.eng.logger.tail if e["event"] == name]
@@ -410,7 +434,7 @@ class TestSlots(EngineCase):
         for _ in range(12):
             self.tick()
         self.assertEqual(len(self.gh.merged), 4)
-        self.assertEqual(self.max_running, {A: 1, B: 1})
+        self.assertEqual(self.max_writers_running, {A: 1, B: 1})
         self.assertGreaterEqual(self.max_total, 2)
 
     def test_slot_limit_fast_lane_first_and_repo_fairness(self) -> None:
@@ -592,6 +616,19 @@ class TestWorktrees(unittest.TestCase):
 
             checker = git_ops.prepare_checker_checkout("o/r", "mc/issue-1", 1, home=home)
             self.assertEqual((checker / "f.txt").read_text(), "changed\n")
+            sha1 = self.git("rev-parse", "HEAD", cwd=checker)
+
+            # Advance origin/mc/issue-1 to a second commit; head_sha pins checker checkout to sha1
+            (one / "f.txt").write_text("changed-v2\n")
+            self.git("commit", "-am", "work-v2", cwd=one)
+            self.git("push", "origin", "mc/issue-1", cwd=one)
+            checker_pinned = git_ops.prepare_checker_checkout("o/r", "mc/issue-1", 1, home=home, head_sha=sha1)
+            self.assertEqual(self.git("rev-parse", "HEAD", cwd=checker_pinned), sha1)
+            self.assertEqual((checker_pinned / "f.txt").read_text(), "changed\n")
+            # Reset back to origin/mc/issue-1 so the remaining assertions see "changed-v2"
+            (one / "f.txt").write_text("changed\n")
+            self.git("commit", "-am", "restore", cwd=one)
+            self.git("push", "origin", "mc/issue-1", cwd=one)
 
             again, preserved = maker(1, True)  # next round continues from the pushed branch, in place
             self.assertEqual((again, preserved), (one, None))
@@ -801,6 +838,264 @@ class TestParallelCheckerAndCi(EngineCase):
         self.assertEqual(self.sessions, [(AGY1, "checker", A)])
         self.assertEqual(len(st["slots"]), 1)
         self.assertIn(f"{A}#9", st["ci_pending"])
+
+
+class TestParallelSameRepoChecker(EngineCase):
+    SHA2 = "b" * 40
+
+    def test_checker_runs_in_parallel_with_same_repo_maker_and_merges_after_maker_finishes(self) -> None:
+        self.write_config(max_slots=3)
+        maker_hold = self.held_role(A, "maker")
+        self.gh.add(A, 24, "issue", "needs-maker")
+        self.gh.add(A, 25, "issue", "needs-maker")
+        self.gh.add(A, 9, "issue")
+        self.gh.add(A, 10, "pr", "needs-checker", branch="mc/issue-9", body="Closes #9")
+
+        # Poll 1: maker #24 starts in slot 1 (held), checker #10 starts in slot 2 in the SAME poll and approves!
+        st = self.tick()
+        self.assertEqual(self.max_writers_running[A], 1)
+        self.assertGreaterEqual(self.max_running[A], 2)
+        self.assertEqual(self.gh.labels(A, 10), {"approved"})
+        self.assertEqual(self.gh.merged, [])  # maker #24 still holds the repo write/merge lock
+
+        # Poll 2 while maker #24 is still running: #10 waits on merge lock, #25 waits on repo busy (maker vs maker)
+        st = self.tick()
+        self.assertEqual(self.gh.merged, [])
+        waiting = {(q["repo"], q["number"]): q["waiting_reason"] for q in st["queue"]}
+        self.assertIn("waiting merge lock", waiting[(A, 10)].lower())
+        self.assertIn("Repo busy: maker running on #24", waiting[(A, 25)])
+        # Maker #24 must not be double-launched on re-poll
+        self.assertEqual(sum(1 for _, role, repo in self.sessions if repo == A and role == "maker"), 1)
+
+        # Maker #24 finishes -> next poll merges PR #10 pinned to SHA
+        maker_hold.set()
+        self.settle()
+        self.tick()
+        self.assertEqual(self.gh.merged, [(A, 10)])
+        self.assertEqual(self.gh.merge_pins, [SHA])
+
+    def test_waiting_reasons_distinguish_merge_lock_from_checker_slot_and_never_repo_busy_for_checker(self) -> None:
+        self.write_config(max_slots=2)
+        maker_hold_a = self.held_role(A, "maker")
+        maker_hold_b = self.held_role(B, "maker")
+        self.gh.add(A, 24, "issue", "needs-maker")
+        self.gh.add(B, 30, "issue", "needs-maker")
+
+        # Poll 1: fill both slots with makers in A and B
+        st = self.tick()
+        slot_roles = sorted((e["repo"], e["role"], e["item_number"]) for e in st["slots"].values())
+        self.assertEqual(slot_roles, [(A, "maker", 24), (B, "maker", 30)])
+
+        # Poll 2: add approved PR #8 and needs-checker PR #12 in repo A while both slots are full
+        self.gh.add(A, 7, "issue")
+        self.gh.add(A, 8, "pr", "approved", branch="mc/issue-7", body="Closes #7")
+        self.gh.add(A, 11, "issue")
+        self.gh.add(A, 12, "pr", "needs-checker", branch="mc/issue-11", body="Closes #11")
+        st = self.tick()
+
+        waiting = {(q["repo"], q["number"]): q["waiting_reason"] for q in st["queue"]}
+        self.assertIn("waiting merge lock", waiting[(A, 8)].lower())
+        self.assertNotIn("waiting checker slot", waiting[(A, 8)].lower())
+        self.assertIn("Waiting checker slot", waiting[(A, 12)])
+        self.assertNotIn("Repo busy", waiting[(A, 12)])
+
+        maker_hold_a.set()
+        maker_hold_b.set()
+        self.settle()
+
+    def test_merge_serializes_per_repo_with_checker_running_and_conflict_returns_to_maker(self) -> None:
+        self.write_config(max_slots=3)
+        checker_hold = self.held_role(A, "checker")
+        self.gh.add(A, 11, "issue")
+        self.gh.add(A, 12, "pr", "needs-checker", branch="mc/issue-11", body="Closes #11")
+        self.gh.add(A, 7, "issue")
+        self.gh.add(A, 8, "pr", "approved", branch="mc/issue-7", body="Closes #7")
+        self.gh.add(A, 9, "issue")
+        self.gh.add(A, 10, "pr", "approved", branch="mc/issue-9", body="Closes #9")
+        self.eng.state["item_history"][f"{A}#7"] = {"approved_sha": SHA}
+        self.eng.state["item_history"][f"{A}#9"] = {"approved_sha": SHA}
+
+        # Poll 1: #8 merges even though checker #12 starts in parallel; #10 waits on per-repo merge lock
+        st = self.tick()
+        self.assertEqual(self.gh.merged, [(A, 8)])
+        waiting = {(q["repo"], q["number"]): q["waiting_reason"] for q in st["queue"]}
+        self.assertIn("waiting merge lock", waiting[(A, 10)].lower())
+
+        # Poll 2: after #8 merged, #10 now has a merge conflict -> sent back to needs-maker
+        self.gh.items[(A, 10)]["mergeable"] = "CONFLICTING"
+        self.tick()
+        self.assertEqual(self.gh.merged, [(A, 8)])
+        self.assertEqual(self.gh.labels(A, 10), {"needs-maker"})
+        self.assertTrue(self.eng.state["item_history"][f"{A}#9"]["is_conflict_delta"])
+
+        checker_hold.set()
+        self.settle()
+
+    def test_head_change_during_parallel_same_repo_checker_invalidates_verdict(self) -> None:
+        self.write_config(max_slots=3)
+        maker_hold = self.held_role(A, "maker")
+        checker_hold = self.held_role(A, "checker")
+        self.gh.add(A, 24, "issue", "needs-maker")
+        self.gh.add(A, 9, "issue")
+        self.gh.add(A, 10, "pr", "needs-checker", branch="mc/issue-9", body="Closes #9")
+
+        st = self.tick()
+        self.assertEqual(len(st["slots"]), 2)
+        # Head moves while checker is reviewing SHA alongside maker #24
+        self.gh.items[(A, 10)]["headRefOid"] = self.SHA2
+        checker_hold.set()
+        self.settle()
+
+        self.assertEqual(self.gh.labels(A, 10), {"needs-checker"})
+        self.assertEqual(self.gh.merged, [])
+        self.assertEqual(len(self.events("checker_stale_verdict")), 1)
+
+        maker_hold.set()
+        self.settle()
+
+
+class TestBatchChecker(EngineCase):
+    SHA2 = "b" * 40
+
+    def test_six_queued_prs_run_in_one_batch_session_with_independent_verdicts_and_parallel_maker(self) -> None:
+        self.write_config(max_slots=3)
+        maker_hold = self.held_role(A, "maker")
+        self.gh.add(A, 24, "issue", "needs-maker")
+        pr_nums = [10, 12, 14, 16, 18, 20]
+        for idx, pr_n in enumerate(pr_nums, 1):
+            self.gh.add(A, idx, "issue")
+            self.gh.add(A, pr_n, "pr", "needs-checker", branch=f"mc/issue-{idx}", body=f"Closes #{idx}")
+
+        self.reply["checker"] = (
+            "Cross-PR summary: #10 and #14 touch shared layout; merge #10 before #14.\n"
+            "MERGE_ORDER: #10, #14, #16, #20\n"
+            "PR #10 VERDICT: APPROVED\n"
+            "PR #12 VERDICT: DEFECTS\n"
+            "PR #14 VERDICT: APPROVED\n"
+            "PR #16 VERDICT: APPROVED\n"
+            "PR #18 VERDICT: NEEDS-NICK\n"
+            "PR #20 VERDICT: APPROVED\n"
+        )
+
+        # Poll 1: maker #24 starts in slot 1 (held) AND ONE batch checker session reviews all 6 PRs in slot 2!
+        self.tick()
+        checker_sessions = [s for s in self.sessions if s[1] == "checker"]
+        self.assertEqual(len(checker_sessions), 1)
+        batch_prompt = next(p for p in self.prompts if "Batch Review Mode" in p)
+        self.assertIn("Cross-PR Awareness", batch_prompt)
+        for pr_n in pr_nums:
+            self.assertIn(f"`#{pr_n}`", batch_prompt)
+
+        # All 6 labels flipped independently; bad PRs (#12 DEFECTS, #18 NEEDS-NICK) did NOT block approvals
+        self.assertEqual(self.gh.labels(A, 10), {"approved"})
+        self.assertEqual(self.gh.labels(A, 12), {"needs-maker"})
+        self.assertEqual(self.gh.labels(A, 14), {"approved"})
+        self.assertEqual(self.gh.labels(A, 16), {"approved"})
+        self.assertEqual(self.gh.labels(A, 18), {"needs-nick"})
+        self.assertEqual(self.gh.labels(A, 20), {"approved"})
+
+        # Every PR in the batch received a verdict comment and approved PRs are pinned to SHA
+        commented_prs = {n for r, n, _ in self.gh.comments if r == A}
+        self.assertTrue(set(pr_nums).issubset(commented_prs))
+        for idx, pr_n in ((1, 10), (3, 14), (4, 16), (6, 20)):
+            self.assertEqual(self.eng.state["item_history"][f"{A}#{idx}"]["approved_sha"], SHA)
+
+        # Merge order recorded in audit event
+        batch_done = self.events("checker_batch_done")
+        self.assertEqual(len(batch_done), 1)
+        self.assertEqual(batch_done[0]["data"]["merge_order"], [10, 14, 16, 20])
+
+        # Approved PRs wait on merge lock while maker #24 runs; after maker finishes, merges serialize 1 per poll
+        self.assertEqual(self.gh.merged, [])
+        maker_hold.set()
+        self.settle()
+        self.tick()
+        self.assertEqual(len(self.gh.merged), 1)
+
+    def test_single_queued_pr_starts_immediately_without_batch_prompt(self) -> None:
+        self.gh.add(A, 1, "issue")
+        self.gh.add(A, 10, "pr", "needs-checker", branch="mc/issue-1", body="Closes #1")
+        self.reply["checker"] = "VERDICT: APPROVED"
+        self.tick()
+        self.assertEqual(len(self.sessions), 1)
+        self.assertNotIn("Opportunistic Multi-PR Session", self.prompts[0])
+        self.assertIn("## Runtime Context", self.prompts[0])
+        self.assertEqual(self.gh.labels(A, 10), {"approved"})
+
+    def test_new_pr_arriving_during_batch_waits_for_next_batch_without_interrupting(self) -> None:
+        self.write_config(max_slots=3)
+        checker_hold = self.held_role(A, "checker")
+        self.gh.add(A, 1, "issue")
+        self.gh.add(A, 10, "pr", "needs-checker", branch="mc/issue-1", body="Closes #1")
+        self.gh.add(A, 2, "issue")
+        self.gh.add(A, 12, "pr", "needs-checker", branch="mc/issue-2", body="Closes #2")
+        self.reply["checker"] = "PR #10 VERDICT: APPROVED\nPR #12 VERDICT: APPROVED\n"
+
+        # Poll 1: batch of #10 and #12 starts and is held
+        st = self.tick()
+        self.assertEqual(len(st["slots"]), 1)
+        slot = next(iter(st["slots"].values()))
+        self.assertTrue(slot.get("batch"))
+        self.assertEqual(len(slot["batch_items"]), 2)
+
+        # New PR #14 arrives while batch is running -> does not interrupt; waits to join next batch
+        self.gh.add(A, 3, "issue")
+        self.gh.add(A, 14, "pr", "needs-checker", branch="mc/issue-3", body="Closes #3")
+        st = self.tick()
+        self.assertEqual(len(self.sessions), 1)
+        waiting = {(q["repo"], q["number"]): q["waiting_reason"] for q in st["queue"]}
+        self.assertIn("will join next batch", waiting[(A, 14)])
+        self.assertNotIn("Repo busy", waiting[(A, 14)])
+
+        # Current batch finishes -> #10 and #12 approved; next poll starts #14 immediately
+        checker_hold.set()
+        self.settle()
+        self.assertEqual(self.gh.labels(A, 10), {"approved"})
+        self.assertEqual(self.gh.labels(A, 12), {"approved"})
+        self.hold_roles.clear()
+        self.reply["checker"] = "VERDICT: APPROVED"
+        self.tick()
+        self.assertEqual(self.gh.labels(A, 14), {"approved"})
+        self.assertEqual(len(self.sessions), 2)
+
+    def test_head_change_on_one_pr_in_batch_invalidates_only_that_pr(self) -> None:
+        checker_hold = self.held_role(A, "checker")
+        self.gh.add(A, 1, "issue")
+        self.gh.add(A, 10, "pr", "needs-checker", branch="mc/issue-1", body="Closes #1")
+        self.gh.add(A, 2, "issue")
+        self.gh.add(A, 12, "pr", "needs-checker", branch="mc/issue-2", body="Closes #2")
+        self.reply["checker"] = "PR #10 VERDICT: APPROVED\nPR #12 VERDICT: APPROVED\n"
+
+        self.tick()
+        # Move head of PR #10 only while batch is running
+        self.gh.items[(A, 10)]["headRefOid"] = self.SHA2
+        checker_hold.set()
+        self.settle()
+
+        # PR #10 stale -> stays needs-checker; PR #12 unchanged -> approved!
+        self.assertEqual(self.gh.labels(A, 10), {"needs-checker"})
+        self.assertEqual(self.gh.labels(A, 12), {"approved"})
+        self.assertEqual(len(self.events("checker_stale_verdict")), 1)
+
+    def test_incompatible_locked_checker_not_mixed_into_batch(self) -> None:
+        self.gh.add(A, 1, "issue")
+        self.gh.add(A, 10, "pr", "needs-checker", branch="mc/issue-1", body="Closes #1")
+        self.gh.add(A, 2, "issue")
+        self.gh.add(A, 12, "pr", "needs-checker", branch="mc/issue-2", body="Closes #2")
+        self.eng.state["item_history"][f"{A}#1"] = {"locked_assignment": {"maker": "claude", "checker": AGY1}}
+        self.eng.state["item_history"][f"{A}#2"] = {"locked_assignment": {"maker": AGY1, "checker": "claude"}}
+        self.reply["checker"] = "VERDICT: APPROVED"
+
+        # Poll 1: #10 runs with AGY1 (not batched with #12 which is locked to claude)
+        self.tick()
+        self.assertEqual(self.sessions, [(AGY1, "checker", A)])
+        self.assertEqual(self.gh.labels(A, 10), {"approved"})
+        self.assertEqual(self.gh.labels(A, 12), {"needs-checker"})
+
+        # Poll 2: #12 runs with its locked checker claude
+        self.tick()
+        self.assertEqual(self.sessions, [(AGY1, "checker", A), ("claude", "checker", A)])
+        self.assertEqual(self.gh.labels(A, 12), {"approved"})
 
 
 if __name__ == "__main__":

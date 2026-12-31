@@ -95,3 +95,15 @@ Both the posted PR comment AND your final response to the runner MUST end with *
 - `VERDICT: APPROVED`
 - `VERDICT: DEFECTS`
 - `VERDICT: NEEDS-NICK`
+
+## Batch Review Mode
+
+When the runner invokes you in **Batch Review Mode** for multiple queued PRs in the same repository:
+
+1. Read shared repo context (`AGENTS.md`, `SPEC.md`, architecture) **once**.
+2. Inspect each PR independently in its own pinned read-only worktree against its own linked issue criteria.
+3. Post an independent review comment on **each** PR (`gh pr comment <pr-number> --body-file <file>`) ending with `VERDICT: APPROVED | DEFECTS | NEEDS-NICK`. One failing PR must never block approval of other PRs.
+4. Check for **cross-PR overlaps/conflicts** (same files touched, conflicting behavior, merge-order dependencies), note them on affected PRs, and state a recommended merge order.
+5. End your final response with:
+   - `MERGE_ORDER: #<prA>, #<prB>, ...`
+   - One `PR #<pr-number> VERDICT: APPROVED | DEFECTS | NEEDS-NICK` line per batched PR.

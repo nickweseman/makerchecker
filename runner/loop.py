@@ -139,6 +139,16 @@ def issue_of(item: QueueItem) -> int:
     return item.number
 
 
+def _slot_item_keys(entry: dict[str, Any]) -> set[str]:
+    """All `repo#issue` keys owned by a slot (one for normal slots, N for a checker batch)."""
+    keys = entry.get("item_keys")
+    if isinstance(keys, list) and keys:
+        return {str(k) for k in keys}
+    repo = str(entry.get("repo") or "")
+    num = int(entry.get("issue_number") or entry.get("pr_number") or 0)
+    return {item_key(repo, num)} if repo and num else set()
+
+
 class RunnerEngine:
     """Polls GitHub on one thread and runs each agent session on its own slot thread.
 
@@ -229,10 +239,13 @@ class RunnerEngine:
             runner = state["runner"]
             if slots:
                 runner["status"] = "running"
-                parts = [
-                    f"{e.get('role')} on {e.get('repo')}#{e.get('pr_number') or e.get('issue_number')}"
-                    for _, e in sorted(slots.items(), key=lambda kv: int(kv[0]))
-                ]
+                parts = []
+                for _, e in sorted(slots.items(), key=lambda kv: int(kv[0])):
+                    batch_items = e.get("batch_items")
+                    if isinstance(batch_items, list) and len(batch_items) > 1:
+                        parts.append(f"{e.get('role')} batch ({len(batch_items)} PRs) on {e.get('repo')}")
+                    else:
+                        parts.append(f"{e.get('role')} on {e.get('repo')}#{e.get('pr_number') or e.get('issue_number')}")
                 waiting = len(state.get("ci_pending") or {})
                 if waiting:
                     parts.append(f"Watching CI for {waiting} item(s)")
@@ -257,7 +270,10 @@ class RunnerEngine:
             pid = int(entry.get("pid") or 0)
             role = entry.get("role")
             agent = str((entry.get("locked_assignment") or {}).get(role) or "")
-            limit = config.checker_timeout_seconds if role == "checker" else config.maker_timeout_seconds
+            limit = int(
+                entry.get("timeout_seconds")
+                or (config.checker_timeout_seconds if role == "checker" else config.maker_timeout_seconds)
+            )
             # The age limit guards against Windows reusing the process id for something unrelated
             if pid and is_pid_alive(pid) and _age_seconds(entry.get("started_at")) < limit:
                 if is_agy_agent(agent) and sid not in self._orphan_leases:
@@ -274,6 +290,24 @@ class RunnerEngine:
                 self._persist(state)
 
     def _handle_interruption(self, state: dict[str, Any], entry: dict[str, Any]) -> None:
+        batch_items = entry.get("batch_items")
+        if isinstance(batch_items, list) and len(batch_items) > 1:
+            for bi in batch_items:
+                sub = {
+                    **entry,
+                    "batch_items": None,
+                    "issue_number": bi.get("issue_number"),
+                    "pr_number": bi.get("pr_number"),
+                    "item_kind": "pr",
+                    "item_number": bi.get("pr_number"),
+                    "interruptions": int(
+                        self._history(
+                            state, item_key(entry.get("repo", ""), int(bi.get("issue_number") or bi.get("pr_number") or 0))
+                        ).get("interruptions", 0)
+                    ),
+                }
+                self._handle_interruption(state, sub)
+            return
         repo = entry.get("repo", "")
         # item_* is what carries the state label: still the issue in round 1, even once its PR exists
         kind = entry.get("item_kind") or ("pr" if entry.get("pr_number") else "issue")
@@ -395,8 +429,9 @@ class RunnerEngine:
         """Write what is still waiting (not running, not waiting on CI without needing checker), and why."""
         with self._lock:
             in_slots = {
-                item_key(e["repo"], int(e.get("issue_number") or e.get("pr_number") or 0))
+                k
                 for e in (state.get("slots") or {}).values()
+                for k in _slot_item_keys(e)
             }
             ci_pending = state.get("ci_pending") or {}
             ci_keys = set(ci_pending)
@@ -1289,7 +1324,7 @@ class RunnerEngine:
         settled: set[str] = set()
         for key, watch in list(state.setdefault("ci_pending", {}).items()):
             active_slot = next(
-                (e for e in list(state["slots"].values()) if item_key(e["repo"], int(e.get("issue_number") or 0)) == key),
+                (e for e in list(state["slots"].values()) if key in _slot_item_keys(e)),
                 None,
             )
             if active_slot and active_slot.get("role") != "checker":
@@ -1725,20 +1760,31 @@ class RunnerEngine:
 
     # --- checker ---
 
-    def _claim_checker(self, config: RunnerConfig, state: dict[str, Any], item: QueueItem) -> str:
-        """Start a checker session for `item`. Returns "" or why it must wait."""
+    def _claim_checker(
+        self,
+        config: RunnerConfig,
+        state: dict[str, Any],
+        item: QueueItem,
+        *,
+        preclaimed_assignment: dict[str, str] | None = None,
+    ) -> str:
+        """Start a single-PR checker session for `item`. Returns "" or why it must wait."""
         issue_number = issue_of(item)
         hist_key = item_key(item.repo, issue_number)
         hist = self._history(state, hist_key)
-        assignment, reason = self._claim_assignment(config, state, item, hist_key, ("checker",))
-        if not assignment:
-            return reason
+        if preclaimed_assignment is not None:
+            assignment = dict(preclaimed_assignment)
+        else:
+            assignment, reason = self._claim_assignment(config, state, item, hist_key, ("checker",))
+            if not assignment:
+                return reason
         entry = {
             "repo": item.repo,
             "issue_number": issue_number,
             "pr_number": item.number,
             "item_kind": "pr",
             "item_number": item.number,
+            "item_keys": [hist_key],
             "branch": item.head_branch,
             "round": int(hist.get("verdicts_count", 0)) + 1,
             "role": "checker",
@@ -1751,6 +1797,436 @@ class RunnerEngine:
             state, entry, assignment["checker"],
             lambda e, release: self._run_checker(config, state, item, hist, hist_key, e, release),
         )
+
+    def _claim_checker_batch(
+        self, config: RunnerConfig, state: dict[str, Any], items: list[QueueItem]
+    ) -> tuple[list[str], str]:
+        """Opportunistically batch multiple queued `needs-checker` PRs in the same repo into ONE session.
+
+        A single queued PR starts immediately as a batch of 1 via `_claim_checker`.
+        Returns (claimed_hist_keys, waiting_reason_if_not_started).
+        """
+        if not items:
+            return [], ""
+        if len(items) == 1:
+            reason = self._claim_checker(config, state, items[0])
+            return ([], reason) if reason else ([item_key(items[0].repo, issue_of(items[0]))], "")
+
+        first = items[0]
+        first_issue = issue_of(first)
+        first_hk = item_key(first.repo, first_issue)
+        first_hist = self._history(state, first_hk)
+        assignment0, reason0 = self._claim_assignment(config, state, first, first_hk, ("checker",))
+        if not assignment0:
+            return [], reason0
+        chosen_checker = assignment0["checker"]
+
+        batch: list[tuple[QueueItem, int, str, dict[str, Any], dict[str, str]]] = [
+            (first, first_issue, first_hk, first_hist, dict(assignment0))
+        ]
+        for it in items[1:]:
+            iss = issue_of(it)
+            hk = item_key(it.repo, iss)
+            h = self._history(state, hk)
+            parked = state.setdefault("parked", {}).get(hk) or {}
+            locked = h.get("locked_assignment") or parked.get("locked_assignment")
+            if isinstance(locked, dict):
+                if locked.get("checker") != chosen_checker:
+                    continue  # respects per-issue locked checker; stays queued for its own agent
+                asgn = dict(locked)
+                with self._lock:
+                    h["locked_assignment"] = dict(asgn)
+                    state["parked"].pop(hk, None)
+                batch.append((it, iss, hk, h, asgn))
+                continue
+            due = choose_next_assignment(config, state)
+            maker_for_it = due["maker"]
+            if maker_for_it == chosen_checker:
+                maker_for_it = (
+                    due["checker"]
+                    if due["checker"] != chosen_checker
+                    else next((a for a in config.agent_pool if a != chosen_checker), due["maker"])
+                )
+            if maker_for_it == chosen_checker:
+                continue
+            asgn = {"maker": maker_for_it, "checker": chosen_checker}
+            with self._lock:
+                record_assignment(state, asgn, hk, due=due)
+                h["locked_assignment"] = dict(asgn)
+                state["parked"].pop(hk, None)
+            batch.append((it, iss, hk, h, asgn))
+
+        if len(batch) == 1:
+            reason = self._claim_checker(config, state, first, preclaimed_assignment=assignment0)
+            return ([], reason) if reason else ([first_hk], "")
+
+        batch_timeout = min(
+            config.checker_timeout_seconds * len(batch),
+            max(config.checker_timeout_seconds, config.maker_timeout_seconds),
+        )
+        entry = {
+            "repo": first.repo,
+            "issue_number": first_issue,
+            "pr_number": first.number,
+            "item_kind": "pr",
+            "item_number": first.number,
+            "item_keys": [hk for _, _, hk, _, _ in batch],
+            "batch": True,
+            "batch_items": [
+                {
+                    "issue_number": iss,
+                    "pr_number": it.number,
+                    "branch": it.head_branch,
+                    "round": int(h.get("verdicts_count", 0)) + 1,
+                    "head_sha": None,
+                }
+                for it, iss, _, h, _ in batch
+            ],
+            "branch": f"batch ({len(batch)} PRs)",
+            "round": int(first_hist.get("verdicts_count", 0)) + 1,
+            "role": "checker",
+            "locked_assignment": dict(assignment0),
+            "started_at": utc_now_iso(),
+            "timeout_seconds": batch_timeout,
+            "pid": None,
+            "interruptions": int(first_hist.get("interruptions", 0)),
+        }
+        reason = self._start_slot(
+            state,
+            entry,
+            chosen_checker,
+            lambda e, release: self._run_checker_batch(config, state, batch, e, release, batch_timeout),
+        )
+        if reason:
+            return [], reason
+        return [hk for _, _, hk, _, _ in batch], ""
+
+    def _apply_checker_verdict(
+        self,
+        state: dict[str, Any],
+        item: QueueItem,
+        hist: dict[str, Any],
+        hist_key: str,
+        issue_number: int,
+        *,
+        result_ok: bool,
+        verdict: str | None,
+        review_text: str,
+        reviewed_sha: str,
+        exit_code: int = 0,
+        timed_out: bool = False,
+    ) -> None:
+        """Apply one PR's fresh checker verdict independently (shared by single-PR and batch checker)."""
+        self._log(
+            state,
+            "checker_done",
+            f"Checker finished on {item.repo}#{item.number} (ok={result_ok}, verdict={verdict})",
+            exit_code=exit_code,
+            timed_out=timed_out,
+            head=reviewed_sha,
+        )
+
+        if not result_ok or verdict is None:
+            retries = int(hist.get("unparseable_retries", 0))
+            if retries < 1:
+                self._set(hist, unparseable_retries=retries + 1)
+                self._log(
+                    state,
+                    "verdict_retry",
+                    f"Unparseable/failed checker verdict on {item.repo}#{item.number}; will re-run once.",
+                )
+                return
+            self.gh.comment(
+                item.repo,
+                "pr",
+                item.number,
+                "Runner escalation: Checker returned an unparseable verdict twice. Flipping to `needs-nick`.",
+            )
+            self._end_watch(state, hist_key)
+            self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-nick")
+            return
+
+        self._set(hist, unparseable_retries=0, interruptions=0, is_conflict_delta=False)
+
+        if verdict == "APPROVED":
+            self._set(hist, approved_sha=reviewed_sha or None)
+            self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "approved")
+            self._log(state, "verdict_approved", f"PR {item.repo}#{item.number} -> approved", head=reviewed_sha)
+            return
+
+        if verdict == "NEEDS-NICK":
+            self._set(hist, approved_sha=None)
+            self._end_watch(state, hist_key)
+            self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-nick")
+            self._log(state, "verdict_needs_nick", f"PR {item.repo}#{item.number} -> needs-nick")
+            return
+
+        # VERDICT: DEFECTS — enforce round cap (unless CI capacity/evidence only -> auto-authorize / ci-blocked)
+        self._set(hist, approved_sha=None)
+        self._end_watch(state, hist_key)
+        verdicts_count = int(hist.get("verdicts_count", 0)) + 1
+        cap = self._effective_defect_cap(hist)
+        self._set(hist, verdicts_count=verdicts_count)
+        if verdicts_count >= cap:
+            ci_only = adapters.is_ci_only_blocker(review_text) or bool(hist.get("last_ci_capacity_blocker"))
+            if ci_only:
+                auto_grants = int(hist.get("auto_ci_grants") or 0)
+                if auto_grants < MAX_AUTO_CI_ROUND_GRANTS:
+                    new_extra = int(hist.get("extra_rounds") or 0) + 1
+                    new_cap = MAX_DEFECT_ROUNDS + new_extra
+                    self._set(hist, extra_rounds=new_extra, auto_ci_grants=auto_grants + 1)
+                    self.gh.comment(
+                        item.repo,
+                        "pr",
+                        item.number,
+                        f"Runner guardrail: reached round {verdicts_count}/{cap} with no blocking code defects "
+                        f"(CI capacity/evidence blocker only). Auto-authorizing +1 extra round (new cap {new_cap}) "
+                        "without gating Nick; flipping to `needs-maker`.",
+                    )
+                    self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-maker")
+                    self._log(
+                        state,
+                        "round_cap_auto_extended",
+                        f"PR {item.repo}#{item.number} hit {cap} rounds (CI capacity/evidence only); "
+                        f"auto-authorized +1 extra round (new cap {new_cap}) -> needs-maker",
+                    )
+                    return
+                reason = (
+                    f"Reached the {cap}-round cap with no blocking code defects (CI capacity/evidence blocker only). "
+                    "Labeled `ci-blocked` instead of `needs-nick`; Muse may authorize extra rounds."
+                )
+                self.gh.comment(item.repo, "pr", item.number, f"Runner guardrail (`ci-blocked`): {reason}")
+                self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "ci-blocked")
+                with self._lock:
+                    state.setdefault("parked", {})[hist_key] = {
+                        "repo": item.repo,
+                        "kind": "ci_blocked",
+                        "number": item.number,
+                        "pr_number": item.number,
+                        "issue_number": issue_number,
+                        "reason": reason,
+                        "reset_time": None,
+                        "parked_at": utc_now_iso(),
+                    }
+                    self._persist(state)
+                self._log(
+                    state,
+                    "round_cap_ci_blocked",
+                    f"PR {item.repo}#{item.number} hit {cap} rounds (CI capacity/evidence only) -> ci-blocked",
+                )
+                return
+            self.gh.comment(
+                item.repo,
+                "pr",
+                item.number,
+                f"Runner guardrail: reached the {cap}-round defect cap. Escalating to `needs-nick`.",
+            )
+            self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-nick")
+            self._log(state, "round_cap_reached", f"PR {item.repo}#{item.number} hit {cap} defect rounds -> needs-nick")
+            return
+
+        self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-maker")
+        self._log(state, "verdict_defects", f"PR {item.repo}#{item.number} defects (round {verdicts_count}/{cap}) -> needs-maker")
+
+    def _run_checker_batch(
+        self,
+        config: RunnerConfig,
+        state: dict[str, Any],
+        batch: list[tuple[QueueItem, int, str, dict[str, Any], dict[str, str]]],
+        entry: dict[str, Any],
+        release_login: Callable[[], None],
+        batch_timeout: int,
+    ) -> None:
+        repo = entry["repo"]
+        checker = entry["locked_assignment"]["checker"]
+        default_branch = self.gh.get_default_branch(repo)
+        prepared: list[dict[str, Any]] = []
+        prompt_items: list[dict[str, object]] = []
+
+        for idx, (item, issue_number, hist_key, hist, _asgn) in enumerate(batch):
+            pr_data = self.gh.get_pr(repo, item.number)
+            initial_comment_count = len(pr_data.get("comments") or [])
+            head_branch = str(pr_data.get("headRefName") or item.head_branch)
+            reviewed_sha = str(pr_data.get("headRefOid") or "")
+            self._set(hist, pr_number=item.number)
+            with self._lock:
+                if isinstance(entry.get("batch_items"), list) and idx < len(entry["batch_items"]):
+                    entry["batch_items"][idx]["branch"] = head_branch
+                    entry["batch_items"][idx]["head_sha"] = reviewed_sha
+            linked_issue = extract_linked_issue(str(pr_data.get("body") or item.body), head_branch)
+            cwd = git_ops.prepare_checker_checkout(
+                repo, head_branch, issue_number, home=self.home, head_sha=reviewed_sha
+            )
+            issue_data = self.gh.get_issue(repo, linked_issue) if linked_issue else {
+                "title": str(pr_data.get("title", item.title)),
+                "body": "(no linked issue found)",
+            }
+            issue_title = str(issue_data.get("title", ""))
+            issue_body = str(issue_data.get("body", ""))
+            is_artifact, tests_gate = self._resolve_artifact_mode(hist, repo, issue_title, issue_body, item.labels)
+            round_num = int(hist.get("verdicts_count", 0)) + 1
+            prepared.append({
+                "item": item,
+                "issue_number": issue_number,
+                "hist_key": hist_key,
+                "hist": hist,
+                "initial_comment_count": initial_comment_count,
+                "reviewed_sha": reviewed_sha,
+                "cwd": cwd,
+            })
+            prompt_items.append({
+                "pr_number": item.number,
+                "pr_title": str(pr_data.get("title", item.title)),
+                "pr_body": str(pr_data.get("body", item.body)),
+                "issue_number": linked_issue or item.number,
+                "issue_title": issue_title,
+                "issue_body": issue_body,
+                "branch": head_branch,
+                "head_sha": reviewed_sha,
+                "worktree": str(cwd),
+                "round_num": round_num,
+                "is_conflict_delta": bool(hist.get("is_conflict_delta")),
+                "artifact_deliverable": is_artifact,
+                "tests_gate": tests_gate,
+            })
+
+        prompt = adapters.build_batch_checker_prompt(repo=repo, default_branch=default_branch, items=prompt_items)
+        pr_nums = [p["item"].number for p in prepared]
+        self._log(
+            state,
+            "checker_batch_start",
+            f"Launching checker batch {checker} on {repo} ({len(prepared)} PRs: {', '.join(f'#{n}' for n in pr_nums)})",
+            pr_numbers=pr_nums,
+            slot=entry["slot"],
+        )
+        result = self._run_agent(
+            state,
+            entry,
+            "checker",
+            prompt,
+            prepared[0]["cwd"],
+            batch_timeout,
+            f"{repo}#batch({len(prepared)})",
+            release_login,
+            grok_model=config.grok_model,
+        )
+
+        # Enforce read-only checker contract across every worktree in the batch
+        for p in prepared:
+            item = p["item"]
+            dirty_files = git_ops.enforce_checker_readonly(p["cwd"])
+            if dirty_files:
+                self._log(
+                    state,
+                    "checker_modified_files",
+                    f"Checker modified {len(dirty_files)} file(s) on {repo}#{item.number}; discarded.",
+                    files=dirty_files,
+                )
+                self.gh.comment(
+                    repo,
+                    "pr",
+                    item.number,
+                    "Runner guardrail warning: Checker modified files in its checkout. "
+                    "All changes were discarded:\n" + "\n".join(f"- `{f}`" for f in dirty_files),
+                )
+
+        batch_verdicts = adapters.parse_batch_verdicts(result.response_text)
+        batch_blockers = adapters.parse_batch_blocker_kinds(result.response_text)
+        merge_order = adapters.parse_merge_order(result.response_text)
+        self._log(
+            state,
+            "checker_batch_done",
+            f"Checker batch finished on {repo} ({len(prepared)} PRs, ok={result.ok}, verdicts={batch_verdicts})",
+            pr_numbers=pr_nums,
+            verdicts=batch_verdicts,
+            merge_order=merge_order,
+            exit_code=result.exit_code,
+            timed_out=result.timed_out,
+        )
+
+        for p in prepared:
+            item = p["item"]
+            hist = p["hist"]
+            hist_key = p["hist_key"]
+            reviewed_sha = p["reviewed_sha"]
+            try:
+                refreshed = self.gh.get_pr(repo, item.number)
+                current_sha = str(refreshed.get("headRefOid") or "")
+
+                comment_verdict: str | None = None
+                comment_body = ""
+                new_comments = (refreshed.get("comments") or [])[p["initial_comment_count"]:]
+                for c in reversed(new_comments):
+                    body = str(c.get("body") or "")
+                    if body.startswith("Runner"):
+                        continue
+                    v = adapters.parse_verdict(body)
+                    if v is not None:
+                        comment_verdict = v
+                        comment_body = body
+                        break
+
+                verdict = comment_verdict or batch_verdicts.get(item.number)
+                if reviewed_sha and current_sha and current_sha != reviewed_sha:
+                    self._log(
+                        state,
+                        "checker_stale_verdict",
+                        f"PR {repo}#{item.number}: ignoring stale checker verdict ({verdict}) for {reviewed_sha[:7]}; "
+                        f"head moved to {current_sha[:7]}, re-queuing checker",
+                        reviewed_sha=reviewed_sha,
+                        current_sha=current_sha,
+                        verdict=verdict,
+                    )
+                    self.gh.comment(
+                        repo,
+                        "pr",
+                        item.number,
+                        f"Runner: ignoring stale checker verdict (`{verdict or 'none'}`) for `{reviewed_sha[:7]}` because "
+                        f"PR head moved to `{current_sha[:7]}`; re-running checker on the new head.",
+                    )
+                    continue
+
+                if comment_verdict is not None:
+                    review_text = comment_body
+                else:
+                    blocker_line = (
+                        f"BLOCKER_KIND: {batch_blockers[item.number]}\n"
+                        if item.number in batch_blockers
+                        else ""
+                    )
+                    review_text = f"{blocker_line}VERDICT: {verdict}" if verdict else ""
+                    if result.ok and verdict is not None:
+                        order_note = (
+                            f"\nRecommended batch merge order: {', '.join(f'#{n}' for n in merge_order)}"
+                            if merge_order
+                            else ""
+                        )
+                        self.gh.comment(
+                            repo,
+                            "pr",
+                            item.number,
+                            f"Checker batch review (`{reviewed_sha[:7]}`):{order_note}\n\n{review_text}",
+                        )
+
+                self._apply_checker_verdict(
+                    state,
+                    item,
+                    hist,
+                    hist_key,
+                    p["issue_number"],
+                    result_ok=result.ok,
+                    verdict=verdict,
+                    review_text=review_text,
+                    reviewed_sha=reviewed_sha,
+                    exit_code=result.exit_code,
+                    timed_out=result.timed_out,
+                )
+            except Exception as exc:
+                self._log(
+                    state,
+                    "error",
+                    f"Failed to apply batch checker verdict for {repo}#{item.number} (other PRs unaffected): {exc}",
+                )
 
     def _run_checker(
         self,
@@ -1771,7 +2247,9 @@ class RunnerEngine:
         self._set(entry, branch=head_branch, head_sha=reviewed_sha)
         self._set(hist, pr_number=item.number)
         linked_issue = extract_linked_issue(str(pr_data.get("body") or item.body), head_branch)
-        cwd = git_ops.prepare_checker_checkout(item.repo, head_branch, entry["issue_number"], home=self.home)
+        cwd = git_ops.prepare_checker_checkout(
+            item.repo, head_branch, entry["issue_number"], home=self.home, head_sha=reviewed_sha
+        )
         issue_data = self.gh.get_issue(item.repo, linked_issue) if linked_issue else {
             "title": str(pr_data.get("title", item.title)),
             "body": "(no linked issue found)",
@@ -1852,116 +2330,19 @@ class RunnerEngine:
             )
             return
 
-        self._log(
+        self._apply_checker_verdict(
             state,
-            "checker_done",
-            f"Checker finished on {item.repo}#{item.number} (ok={result.ok}, verdict={verdict})",
+            item,
+            hist,
+            hist_key,
+            entry["issue_number"],
+            result_ok=result.ok,
+            verdict=verdict,
+            review_text=review_text,
+            reviewed_sha=reviewed_sha,
             exit_code=result.exit_code,
             timed_out=result.timed_out,
-            head=reviewed_sha,
         )
-
-        if not result.ok or verdict is None:
-            retries = int(hist.get("unparseable_retries", 0))
-            if retries < 1:
-                self._set(hist, unparseable_retries=retries + 1)
-                self._log(
-                    state,
-                    "verdict_retry",
-                    f"Unparseable/failed checker verdict on {item.repo}#{item.number}; will re-run once.",
-                )
-                return
-            self.gh.comment(
-                item.repo,
-                "pr",
-                item.number,
-                "Runner escalation: Checker returned an unparseable verdict twice. Flipping to `needs-nick`.",
-            )
-            self._end_watch(state, hist_key)
-            self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-nick")
-            return
-
-        self._set(hist, unparseable_retries=0, interruptions=0, is_conflict_delta=False)
-
-        if verdict == "APPROVED":
-            self._set(hist, approved_sha=reviewed_sha or None)
-            self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "approved")
-            self._log(state, "verdict_approved", f"PR {item.repo}#{item.number} -> approved", head=reviewed_sha)
-            return
-
-        if verdict == "NEEDS-NICK":
-            self._set(hist, approved_sha=None)
-            self._end_watch(state, hist_key)
-            self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-nick")
-            self._log(state, "verdict_needs_nick", f"PR {item.repo}#{item.number} -> needs-nick")
-            return
-
-        # VERDICT: DEFECTS — enforce round cap (unless CI capacity/evidence only -> auto-authorize / ci-blocked)
-        self._set(hist, approved_sha=None)
-        self._end_watch(state, hist_key)
-        verdicts_count = int(hist.get("verdicts_count", 0)) + 1
-        cap = self._effective_defect_cap(hist)
-        self._set(hist, verdicts_count=verdicts_count)
-        if verdicts_count >= cap:
-            ci_only = adapters.is_ci_only_blocker(review_text) or bool(hist.get("last_ci_capacity_blocker"))
-            if ci_only:
-                auto_grants = int(hist.get("auto_ci_grants") or 0)
-                if auto_grants < MAX_AUTO_CI_ROUND_GRANTS:
-                    new_extra = int(hist.get("extra_rounds") or 0) + 1
-                    new_cap = MAX_DEFECT_ROUNDS + new_extra
-                    self._set(hist, extra_rounds=new_extra, auto_ci_grants=auto_grants + 1)
-                    self.gh.comment(
-                        item.repo,
-                        "pr",
-                        item.number,
-                        f"Runner guardrail: reached round {verdicts_count}/{cap} with no blocking code defects "
-                        f"(CI capacity/evidence blocker only). Auto-authorizing +1 extra round (new cap {new_cap}) "
-                        "without gating Nick; flipping to `needs-maker`.",
-                    )
-                    self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-maker")
-                    self._log(
-                        state,
-                        "round_cap_auto_extended",
-                        f"PR {item.repo}#{item.number} hit {cap} rounds (CI capacity/evidence only); "
-                        f"auto-authorized +1 extra round (new cap {new_cap}) -> needs-maker",
-                    )
-                    return
-                reason = (
-                    f"Reached the {cap}-round cap with no blocking code defects (CI capacity/evidence blocker only). "
-                    "Labeled `ci-blocked` instead of `needs-nick`; Muse may authorize extra rounds."
-                )
-                self.gh.comment(item.repo, "pr", item.number, f"Runner guardrail (`ci-blocked`): {reason}")
-                self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "ci-blocked")
-                with self._lock:
-                    state.setdefault("parked", {})[hist_key] = {
-                        "repo": item.repo,
-                        "kind": "ci_blocked",
-                        "number": item.number,
-                        "pr_number": item.number,
-                        "issue_number": entry["issue_number"],
-                        "reason": reason,
-                        "reset_time": None,
-                        "parked_at": utc_now_iso(),
-                    }
-                    self._persist(state)
-                self._log(
-                    state,
-                    "round_cap_ci_blocked",
-                    f"PR {item.repo}#{item.number} hit {cap} rounds (CI capacity/evidence only) -> ci-blocked",
-                )
-                return
-            self.gh.comment(
-                item.repo,
-                "pr",
-                item.number,
-                f"Runner guardrail: reached the {cap}-round defect cap. Escalating to `needs-nick`.",
-            )
-            self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-nick")
-            self._log(state, "round_cap_reached", f"PR {item.repo}#{item.number} hit {cap} defect rounds -> needs-nick")
-            return
-
-        self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-maker")
-        self._log(state, "verdict_defects", f"PR {item.repo}#{item.number} defects (round {verdicts_count}/{cap}) -> needs-maker")
 
     # --- needs-nick visibility & escalation emails ---
 
@@ -2141,20 +2522,40 @@ class RunnerEngine:
         reasons: dict[str, str] = {}
         merged: set[str] = set()
 
-        def repo_holder(repo: str) -> dict[str, Any] | None:
-            return next((e for e in state["slots"].values() if e["repo"] == repo), None)
+        def item_holder(hkey: str) -> dict[str, Any] | None:
+            return next(
+                (e for e in state["slots"].values() if hkey in _slot_item_keys(e)),
+                None,
+            )
+
+        def writer_holder(repo: str) -> dict[str, Any] | None:
+            """Per-repo write lock holder: maker or verify (read-only checker slots never hold it)."""
+            return next(
+                (e for e in state["slots"].values() if e["repo"] == repo and e.get("role") != "checker"),
+                None,
+            )
+
+        def checker_holder(repo: str) -> dict[str, Any] | None:
+            """Active checker (or checker batch) in `repo`; new PRs wait to join the next batch."""
+            return next(
+                (e for e in state["slots"].values() if e["repo"] == repo and e.get("role") == "checker"),
+                None,
+            )
 
         for wr, item in entries:
             key = item_key(item.repo, item.number)
             hist_key = item_key(item.repo, issue_of(item))
             if item.action_label != "approved" or hist_key in settled:
                 continue
+            if item_holder(hist_key):
+                continue
             if self._finished_at.get(item.repo, 0) > poll_started:
                 reasons[key] = "Repo changed during this poll; checking again shortly"
-            elif repo_holder(item.repo):
-                reasons[key] = "Waiting to merge until the running session in this repo ends"
+            elif (writer := writer_holder(item.repo)):
+                number = writer.get("pr_number") or writer.get("issue_number")
+                reasons[key] = f"Waiting to merge (waiting merge lock: {writer['role']} running on #{number})"
             elif item.repo in merged:
-                reasons[key] = "Merges one PR per repo per poll"
+                reasons[key] = "Waiting to merge (waiting merge lock: one PR per repo per poll)"
             else:
                 try:
                     did_merge, reason = self._handle_approved_pr(state, item)
@@ -2166,38 +2567,68 @@ class RunnerEngine:
                     reasons[key] = f"Merge failed: {exc}"
                     self._log(state, "error", f"Merge step failed for {key} (will retry): {exc}")
 
+        claimed_keys: set[str] = set()
         for wr, item in entries:
             key = item_key(item.repo, item.number)
             hist_key = item_key(item.repo, issue_of(item))
             watch = state["ci_pending"].get(hist_key)
-            if item.action_label == "approved" or hist_key in settled:
+            if item.action_label == "approved" or hist_key in settled or hist_key in claimed_keys:
                 continue
+            if item_holder(hist_key):
+                continue  # this item already has an active slot
             if watch and watch["status"] != "green" and item.action_label != "needs-checker":
                 continue
             if self._finished_at.get(item.repo, 0) > poll_started:
                 reasons[key] = "Repo changed during this poll; checking again shortly"
                 continue  # this listing predates a session that just ended
-            holder = repo_holder(item.repo)
-            if holder:
-                number = holder.get("pr_number") or holder.get("issue_number")
-                reasons[key] = f"Repo busy: {holder['role']} running on #{number}"
+            is_fast_verify = bool(watch and watch["status"] == "green" and watch.get("fast_lane"))
+            is_checker = item.action_label == "needs-checker" and not is_fast_verify
+            if not is_checker:
+                holder = writer_holder(item.repo)
+                if holder:
+                    number = holder.get("pr_number") or holder.get("issue_number")
+                    reasons[key] = f"Repo busy: {holder['role']} running on #{number}"
+                    continue
+            elif checker_holder(item.repo):
+                reasons[key] = "Waiting checker slot (checker session running in this repo; will join next batch)"
                 continue
             if len(state["slots"]) >= config.max_slots:
-                reasons[key] = f"All {config.max_slots} slots are in use"
+                if is_checker:
+                    reasons[key] = f"Waiting checker slot (all {config.max_slots} slots are in use)"
+                else:
+                    reasons[key] = f"Waiting maker slot (all {config.max_slots} slots are in use)"
                 continue
             try:
-                if watch and watch["status"] == "green" and watch.get("fast_lane"):
+                if is_fast_verify:
                     reason = self._claim_verify(state, wr, hist_key, watch)
-                elif item.action_label == "needs-checker":
-                    reason = self._claim_checker(config, state, item)
+                    started = [] if reason else [hist_key]
+                elif is_checker:
+                    batch_candidates = [
+                        it2
+                        for _, it2 in entries
+                        if it2.repo == item.repo
+                        and it2.action_label == "needs-checker"
+                        and item_key(it2.repo, issue_of(it2)) not in settled
+                        and item_key(it2.repo, issue_of(it2)) not in claimed_keys
+                        and not item_holder(item_key(it2.repo, issue_of(it2)))
+                        and not (
+                            (w2 := state["ci_pending"].get(item_key(it2.repo, issue_of(it2))))
+                            and w2["status"] == "green"
+                            and w2.get("fast_lane")
+                        )
+                    ]
+                    started, reason = self._claim_checker_batch(config, state, batch_candidates)
                 else:
                     reason = self._claim_maker(config, state, wr, item)
+                    started = [] if reason else [hist_key]
             except Exception as exc:
                 reason = f"Could not start: {exc}"
+                started = []
                 self._log(state, "error", f"Could not start {key} (will retry): {exc}")
             if reason:
                 reasons[key] = reason
                 continue
+            claimed_keys.update(started)
             with self._lock:
                 served = state.setdefault("repo_served", {})
                 served[item.repo] = max(served.values(), default=0) + 1

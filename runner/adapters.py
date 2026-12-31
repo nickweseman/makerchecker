@@ -16,6 +16,9 @@ from .config import DEFAULT_GROK_MODEL, INCLUDED_GROK_MODELS, NO_WINDOW, get_rep
 from .quota import clean_claude_env, clean_grok_env, find_agy_exe, find_claude_exe, find_grok_exe
 
 _VERDICT_RE = re.compile(r"^VERDICT:\s*(APPROVED|DEFECTS|NEEDS-NICK)$")
+_BATCH_VERDICT_RE = re.compile(r"^(?:PR\s*)?#(\d+)\s+VERDICT:\s*(APPROVED|DEFECTS|NEEDS-NICK)\s*$", re.IGNORECASE | re.MULTILINE)
+_BATCH_BLOCKER_KIND_RE = re.compile(r"^(?:PR\s*)?#(\d+)\s+BLOCKER_KIND:\s*(CI_ONLY|CODE)\s*$", re.IGNORECASE | re.MULTILINE)
+_MERGE_ORDER_RE = re.compile(r"^MERGE_ORDER:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 _BLOCKER_KIND_RE = re.compile(r"^BLOCKER_KIND:\s*(CI_ONLY|CODE)\s*$", re.MULTILINE)
 _MAKER_STATUS_RE = re.compile(r"^MAKER_STATUS:\s*(READY|CI_PENDING|NEEDS-NICK)$")
 _CI_RUNS_RE = re.compile(r"^CI_RUNS:\s*(.*)$", re.MULTILINE)
@@ -186,6 +189,84 @@ def build_checker_prompt(
         "\n### Pull Request Body\n\n" + (pr_body.strip() or "(empty)"),
     ])
     return "\n".join(parts) + "\n"
+
+
+def build_batch_checker_prompt(
+    repo: str,
+    default_branch: str,
+    items: list[dict[str, object]],
+) -> str:
+    """Build a single shared-context checker prompt for reviewing multiple PRs in one repo."""
+    role_text = load_role_prompt("checker")
+    pr_nums = ", ".join(f"#{it['pr_number']}" for it in items)
+    parts = [
+        role_text.strip(),
+        "\n---\n## Batch Review Mode (Opportunistic Multi-PR Session)\n",
+        f"- **Repository:** `{repo}`",
+        f"- **Default branch:** `{default_branch}`",
+        f"- **Batched PRs ({len(items)}):** {pr_nums}",
+        "",
+        "You are reviewing all PRs listed below in **one** session to avoid reloading repository context repeatedly:",
+        "1. Load shared repo context (`AGENTS.md`, `SPEC.md`, architecture, conventions) **once**.",
+        "2. Review **each PR independently** in its own checked-out read-only worktree (pinned at its exact head SHA) against its own linked issue acceptance criteria.",
+        "3. Post an **independent verdict comment on each PR** via `gh pr comment <pr_number> --body-file <file>` ending with `VERDICT: APPROVED`, `VERDICT: DEFECTS`, or `VERDICT: NEEDS-NICK` (with concrete file/line fixes for any defects). One bad PR must never block approval of other PRs.",
+        "4. **Cross-PR Awareness (Required):** Compare touched files and behavioral interactions across all batched PRs. Flag any overlapping files, conflicting behavior, or merge-order dependencies in affected PR comments and in your final summary, and recommend a merge order.",
+        "5. **Exact Final Verdict Lines (Required):** End your final response with plain-text lines (no bold, no backticks) in this exact format — one verdict line per PR:",
+        "",
+        "```text",
+        f"MERGE_ORDER: {pr_nums}",
+        *[f"PR #{it['pr_number']} VERDICT: APPROVED | DEFECTS | NEEDS-NICK" for it in items],
+        "```",
+        "(If a PR's only blocker is CI capacity/evidence with no code defects, also include `PR #<n> BLOCKER_KIND: CI_ONLY`.)",
+    ]
+    for idx, it in enumerate(items, 1):
+        artifact_deliverable = bool(it.get("artifact_deliverable"))
+        tests_gate = bool(it.get("tests_gate"))
+        parts.extend([
+            f"\n---\n## PR {idx} of {len(items)}: `#{it['pr_number']}` — {it.get('pr_title') or ''}\n",
+            f"- **Linked Issue:** `#{it['issue_number']}` — {it.get('issue_title') or ''}",
+            f"- **Branch:** `{it.get('branch') or ''}`",
+            f"- **Head SHA (pinned):** `{it.get('head_sha') or ''}`",
+            f"- **Checked-out Worktree (read-only):** `{it.get('worktree') or ''}`",
+            f"- **Review Round:** {it.get('round_num', 1)}",
+            f"- **Conflict Delta Review:** {'YES — verify mechanical conflict resolution preserved both PR criteria and default branch changes; escalate semantic conflicts with VERDICT: NEEDS-NICK.' if it.get('is_conflict_delta') else 'No'}",
+        ])
+        if artifact_deliverable:
+            gate_desc = (
+                "YES — downloadable artifact, AND issue explicitly states tests gate delivery."
+                if tests_gate
+                else "YES — downloadable artifact. Build + artifact + inspection + code review is the delivery gate. Report simulator/UI/unit test failures as Known Test Limits, NOT as blockers to APPROVED."
+            )
+            parts.append(f"- **Artifact Deliverable Gate:** {gate_desc}")
+        parts.extend([
+            f"\n### Linked Issue #{it['issue_number']} Body\n\n" + (str(it.get("issue_body") or "").strip() or "(empty)"),
+            f"\n### Pull Request #{it['pr_number']} Body\n\n" + (str(it.get("pr_body") or "").strip() or "(empty)"),
+        ])
+    return "\n".join(parts) + "\n"
+
+
+def parse_batch_verdicts(text: str) -> dict[int, str]:
+    """Parse `PR #<n> VERDICT: APPROVED | DEFECTS | NEEDS-NICK` lines from a batch checker response."""
+    verdicts: dict[int, str] = {}
+    for m in _BATCH_VERDICT_RE.finditer(text or ""):
+        verdicts[int(m.group(1))] = m.group(2).upper()
+    return verdicts
+
+
+def parse_batch_blocker_kinds(text: str) -> dict[int, str]:
+    """Parse optional `PR #<n> BLOCKER_KIND: CI_ONLY | CODE` lines from a batch checker response."""
+    kinds: dict[int, str] = {}
+    for m in _BATCH_BLOCKER_KIND_RE.finditer(text or ""):
+        kinds[int(m.group(1))] = m.group(2).upper()
+    return kinds
+
+
+def parse_merge_order(text: str) -> list[int]:
+    """Parse `MERGE_ORDER: #10, #12, ...` from a batch checker response."""
+    matches = _MERGE_ORDER_RE.findall(text or "")
+    if not matches:
+        return []
+    return list(dict.fromkeys(int(n) for n in re.findall(r"#(\d+)", matches[-1])))
 
 
 def _last_non_empty_line(text: str) -> str:

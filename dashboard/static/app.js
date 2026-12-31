@@ -333,7 +333,8 @@
     const makerStepCls = role === "maker" ? "active" : "done";
     const checkerStepCls = role === "checker" ? "active" : role === "verify" ? "done" : "";
     const mergeStepCls = role === "verify" ? "active" : "";
-    const roleText = role === "verify" ? "fast-lane tests" : f.role;
+    const batchItems = Array.isArray(f.batch_items) && f.batch_items.length > 1 ? f.batch_items : null;
+    const roleText = role === "verify" ? "fast-lane tests" : batchItems ? `checker batch (${batchItems.length} PRs)` : f.role;
     const elapsed = formatElapsed(f.started_at);
     const slotKey = `${f.repo}#${f.issue_number || f.pr_number}`;
     const ciWait = ciPendingMap && ciPendingMap[slotKey];
@@ -341,19 +342,28 @@
     const lanePills = ciWait
       ? renderLaneStatusPills(ciWait.build_status, ciWait.test_status, ciWait.artifact_deliverable, ciWait.tests_gate)
       : "";
+    const titleHtml = batchItems
+      ? `${escapeHtml(f.repo)} ` +
+        batchItems
+          .map((bi) => {
+            const biUrl = ghIssueUrl(f.repo, bi.pr_number, true);
+            return `<a class="gh-link" href="${escapeHtml(biUrl)}" target="_blank" rel="noopener noreferrer">#${escapeHtml(bi.pr_number)}</a>`;
+          })
+          .join(", ")
+      : `<a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(f.repo)}#${escapeHtml(num)}</a>`;
     return `
       <div class="inflight-card">
         <div class="inflight-top">
           <div>
             <div class="inflight-title">
-              <a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(f.repo)}#${escapeHtml(num)}</a>
+              ${titleHtml}
             </div>
             <div class="small muted">Slot ${escapeHtml(f.slot || 1)} · started ${escapeHtml(formatCentralTime(f.started_at || "", true))}${elapsed ? ` (${elapsed} elapsed)` : ""}</div>
           </div>
           <div class="row-gap">
             ${lanePills}
             ${hasCiWait && !lanePills ? `<span class="pill pill-muted pill-xs">CI waiting in parallel</span>` : ""}
-            <span class="pill pill-running"><span class="dot"></span>${escapeHtml(roleText)} · round ${escapeHtml(f.round)}</span>
+            <span class="pill pill-running"><span class="dot"></span>${escapeHtml(roleText)}${batchItems ? "" : ` · round ${escapeHtml(f.round)}`}</span>
           </div>
         </div>
 
@@ -762,7 +772,11 @@
     const ciPendingMap = st.ci_pending || {};
     const slotByItemKey = {};
     for (const f of slots) {
-      slotByItemKey[`${f.repo}#${f.issue_number || f.pr_number}`] = f;
+      if (Array.isArray(f.item_keys) && f.item_keys.length) {
+        for (const k of f.item_keys) slotByItemKey[k] = f;
+      } else {
+        slotByItemKey[`${f.repo}#${f.issue_number || f.pr_number}`] = f;
+      }
     }
     $("slotCount").textContent = `${slots.length} of ${maxSlots} slots in use`;
     if (slots.length === 0) {

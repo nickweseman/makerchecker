@@ -8,11 +8,26 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
-from .config import NO_WINDOW, get_repos_dir, get_worktrees_dir
+from .config import NO_WINDOW, get_home_dir, get_repos_dir, get_worktrees_dir
 from .github_ops import find_gh_exe
+
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[tuple[str, str], threading.RLock] = {}
+
+
+def _repo_lock(repo: str, home: Path | None = None) -> threading.RLock:
+    """Serialize git base-clone mutations (fetch/worktree add/remove) per (home, repo)."""
+    key = (str((home or get_home_dir()).resolve()), repo.lower())
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _REPO_LOCKS[key] = lock
+        return lock
 
 
 def repo_clone_dir(repo: str, role: str = "maker", home: Path | None = None) -> Path:
@@ -144,28 +159,29 @@ def prepare_maker_worktree(
     A leftover worktree holding uncommitted or unpushed work is moved aside, never discarded.
     Returns (worktree, moved-aside path or None).
     """
-    base = _prepare_base(repo, home)
-    path = item_worktree_dir(repo, issue_number, "maker", home)
-    start = f"origin/{branch}" if resume and _ref_exists(f"origin/{branch}", base) else f"origin/{default_branch}"
-    preserved: Path | None = None
-    if (path / ".git").exists():
-        unpushed = _git(["rev-list", "-n", "1", "HEAD", "--not", "--remotes"], cwd=path).strip()
-        if get_dirty_files(path) or unpushed:
-            preserved = _unique_preserved_path(path)
-            _git(["checkout", "--detach"], cwd=path)
-            _git(["worktree", "move", str(path), str(preserved)], cwd=base)
-    elif path.exists():
-        if path.is_dir() and not any(path.iterdir()):
-            path.rmdir()
+    with _repo_lock(repo, home):
+        base = _prepare_base(repo, home)
+        path = item_worktree_dir(repo, issue_number, "maker", home)
+        start = f"origin/{branch}" if resume and _ref_exists(f"origin/{branch}", base) else f"origin/{default_branch}"
+        preserved: Path | None = None
+        if (path / ".git").exists():
+            unpushed = _git(["rev-list", "-n", "1", "HEAD", "--not", "--remotes"], cwd=path).strip()
+            if get_dirty_files(path) or unpushed:
+                preserved = _unique_preserved_path(path)
+                _git(["checkout", "--detach"], cwd=path)
+                _git(["worktree", "move", str(path), str(preserved)], cwd=base)
+        elif path.exists():
+            if path.is_dir() and not any(path.iterdir()):
+                path.rmdir()
+            else:
+                preserved = _unique_preserved_path(path)
+                path.rename(preserved)
+        if (path / ".git").exists():
+            _git(["checkout", "-B", branch, start], cwd=path)
         else:
-            preserved = _unique_preserved_path(path)
-            path.rename(preserved)
-    if (path / ".git").exists():
-        _git(["checkout", "-B", branch, start], cwd=path)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _git(["worktree", "add", "-B", branch, str(path), start], cwd=base)
-    return path, preserved
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _git(["worktree", "add", "-B", branch, str(path), start], cwd=base)
+        return path, preserved
 
 
 def prepare_checker_checkout(
@@ -173,42 +189,46 @@ def prepare_checker_checkout(
     branch: str,
     issue_number: int,
     home: Path | None = None,
+    head_sha: str = "",
 ) -> Path:
-    """Prepare this item's own clean, detached Checker worktree of the PR branch."""
-    base = _prepare_base(repo, home)
-    path = item_worktree_dir(repo, issue_number, "checker", home)
-    if not (path / ".git").exists():
-        if path.exists():
-            _remove_tree(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _git(["worktree", "add", "--detach", str(path), f"origin/{branch}"], cwd=base)
+    """Prepare this item's own clean, detached Checker worktree at `head_sha` (or `origin/{branch}`)."""
+    with _repo_lock(repo, home):
+        base = _prepare_base(repo, home)
+        target_ref = head_sha if (head_sha and _ref_exists(head_sha, base)) else f"origin/{branch}"
+        path = item_worktree_dir(repo, issue_number, "checker", home)
+        if not (path / ".git").exists():
+            if path.exists():
+                _remove_tree(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _git(["worktree", "add", "--detach", str(path), target_ref], cwd=base)
+            return path
+        if get_dirty_files(path):
+            # Checker should always start clean; discard its leftovers if any before starting
+            _git(["reset", "--hard", "HEAD"], cwd=path)
+            _git(["clean", "-fd"], cwd=path)
+        _git(["checkout", "--detach", target_ref], cwd=path)
         return path
-    if get_dirty_files(path):
-        # Checker should always start clean; discard its leftovers if any before starting
-        _git(["reset", "--hard", "HEAD"], cwd=path)
-        _git(["clean", "-fd"], cwd=path)
-    _git(["checkout", "--detach", f"origin/{branch}"], cwd=path)
-    return path
 
 
 def cleanup_item_worktrees(repo: str, issue_number: int, branch: str, home: Path | None = None) -> list[str]:
     """Remove every worktree of a finished (merged) item, including moved-aside ones."""
-    parent = get_worktrees_dir(home) / repo.replace("/", "__")
-    paths = sorted(parent.glob(f"issue-{issue_number}-*")) if parent.is_dir() else []
-    if not paths:
-        return []
-    base = repo_clone_dir(repo, home=home)
-    for path in paths:
-        try:
-            _git(["worktree", "remove", "--force", str(path)], cwd=base)
-        except RuntimeError:
-            pass
-        if path.exists():
-            _remove_tree(path)
-    _git(["worktree", "prune"], cwd=base)
-    if branch and _ref_exists(f"refs/heads/{branch}", base):
-        _git(["branch", "-D", branch], cwd=base)
-    return [p.name for p in paths]
+    with _repo_lock(repo, home):
+        parent = get_worktrees_dir(home) / repo.replace("/", "__")
+        paths = sorted(parent.glob(f"issue-{issue_number}-*")) if parent.is_dir() else []
+        if not paths:
+            return []
+        base = repo_clone_dir(repo, home=home)
+        for path in paths:
+            try:
+                _git(["worktree", "remove", "--force", str(path)], cwd=base)
+            except RuntimeError:
+                pass
+            if path.exists():
+                _remove_tree(path)
+        _git(["worktree", "prune"], cwd=base)
+        if branch and _ref_exists(f"refs/heads/{branch}", base):
+            _git(["branch", "-D", branch], cwd=base)
+        return [p.name for p in paths]
 
 
 def enforce_checker_readonly(cwd: Path) -> list[str]:
