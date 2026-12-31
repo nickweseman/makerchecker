@@ -5,13 +5,14 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-31)
 
-- **Fourth Antigravity account, `agy:hunt4332yes@gmail.com` (requested by Nick 2026-12-31): merged, NOT YET VERIFIED LIVE.** $9.99 x 2 promo, expires 2027-02-28.
+- **Fourth Antigravity account, `agy:hunt4332yes@gmail.com` (requested by Nick 2026-12-31): LIVE on the laptop since 2026-12-31 14:32 Central (`3786fb2`).** $9.99 x 2 promo, expires 2027-02-28.
   - `runner/config.py`: added to `VALID_AGENTS` before `grok`. `ACCOUNT_EXPIRES_ON` now uses account names as keys instead of positions in `VALID_AGENTS`; the other dates did not change.
   - `POOL_MIGRATIONS` in `runner/config.py` replaces the grok-only code in `load_config`: each account listed there joins an existing `agent_pool` once, and removing it from the pool later sticks. **For the next new account, add it there too.**
   - `dashboard/server.py`: `ACCOUNT_METADATA` entry. `maker-checker-spec.md`: account lists.
   - Everything else follows `VALID_AGENTS` and needed no change: dashboard page, MCP choices, quota refresh, rotation and urgency. Each was read, and most are covered by the new tests.
   - **Verified:** 259/259 tests; 8 new ones in `tests/test_fourth_agy_account.py`. Its saved login exists in Windows Credential Manager and belongs to that email.
-  - **Not verified:** its card, quota, and a real switch to it and back. Steps: "Where work picks up next".
+  - **Verified live 2026-12-31 14:36 Central:** `get_status` lists it in `valid_agents` and `agent_pool`. A full refresh switched from it to each other agy account and back to it, and read its quota (weekly 99.9%).
+  - **Not verified:** a maker or checker session on it, and its card in Edge.
   - **Gotcha when adding an account:** the first new process to start writes the account into `config.json`, and a process still on the old code then rejects the whole file. The runner updates itself when no session is running, but the dashboard does not, so the dashboard and its MCP tools fail with `Invalid agent_pool entry` until `MakerChecker-Dashboard` is rerun. Checked by running the old code on a migrated config.
 - **Five changes against stuck, lost and needlessly escalated items (approved by Nick 2026-12-31): LIVE on the laptop.** How they work: "Upkeep" below.
   - Why: a review with nine simulated failures found that one network drop or one failed session could end in `needs-nick`, that an item without a label was never seen again, and that nothing looked at `master` after a merge.
@@ -386,7 +387,9 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 
 ## Where work picks up next
 
-- **Finish the fourth Antigravity account** (merged 2026-12-31): with no session running, rerun `MakerChecker-Runner` and `MakerChecker-Dashboard`. Then check that the dashboard shows hunt4332yes with quota, that `get_status` lists it in `valid_agents` and `agent_pool`, and that a quota refresh switches to it and back without a login prompt. Close Antigravity first: the login is never switched while it is open.
+- **Open bug, fix not approved yet (found 2026-12-31): a second opinion inside a code block is thrown away.** `lift_log_native` PR 27 hit the 3-round cap. Grok answered `TRIAGE: MAKER` with instructions both times, but wrapped the lines in a code block as `TRIAGE.md` shows them. The last line was then the closing fence, `parse_triage` found no valid final line, and the PR went to Nick.
+  - `_last_non_empty_line` in `runner/adapters.py` should skip a closing fence. The verdict parser uses it too and rejects a fenced verdict the same way.
+  - The failed answer is not logged, so it could only be found in Grok's own session files. Log it. The second try also went to the same account.
 - **In progress at 2026-12-30 12:30 Central** (check the labels for the current state): makers running on `home#1` (PR 2 open), `murdoku#1` and `repair_tracker#1`, and `index#3` queued. After each of the first three merges, check in its Pages build log that the migration step ran. Nick's decision for the first three: D1 migrations run inside the Pages build when `CF_PAGES_BRANCH=master`, with the token and account ID as Production variables, and no GitHub Actions deploy path. Both values are in the secrets store for those apps.
 - **`maker-deploy` cannot read Workers logs or KV, or edit DNS.** An item that needs those (`index#3` A5 may) ends in `needs-nick` unless a synthetic test is accepted.
 - **Waiting on Nick:** a warranty test capture (proves the confirmation email), and whether to use a D1-only token for the three Pages apps (see "Maker Cloudflare login").
