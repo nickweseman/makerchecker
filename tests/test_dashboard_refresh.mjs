@@ -153,6 +153,55 @@ async function testScrollPreservedAcrossPoll() {
   assert.equal(page.window.scrollY, 320);
 }
 
+async function testParallelCheckerAndCiBothVisible() {
+  const page = await bootDashboard({
+    stateImpl: async () =>
+      sampleState({
+        runner: { status: "running", last_poll_at: "2026-12-30T23:41:06Z", commit: "abc" },
+        slots: {
+          "1": {
+            slot: 1,
+            repo: "nickweseman/lift_log_native",
+            issue_number: 9,
+            pr_number: 10,
+            role: "checker",
+            round: 1,
+            branch: "mc/issue-9",
+            pid: 4242,
+            started_at: "2026-12-30T23:40:00Z",
+            locked_assignment: { maker: "grok", checker: "claude" },
+          },
+        },
+        ci_pending: {
+          "nickweseman/lift_log_native#9": {
+            repo: "nickweseman/lift_log_native",
+            kind: "pr",
+            number: 10,
+            issue_number: 9,
+            pr_number: 10,
+            parallel_checker: true,
+            label: "needs-checker",
+            status: "watching",
+            since: "2026-12-30T23:35:00Z",
+            last_checked_at: "2026-12-30T23:41:00Z",
+            runs: [
+              { id: 1, name: "iOS", url: "https://example.test/1", attempt: 1, outcome: "pending" },
+              { id: 2, name: "Tests", url: "https://example.test/2", attempt: 1, outcome: "green" },
+            ],
+          },
+        },
+      }),
+  });
+  const inFlightHtml = page.elements.get("inFlightBox").innerHTML;
+  const ciHtml = page.elements.get("ciBox").innerHTML;
+  assert.match(inFlightHtml, /nickweseman\/lift_log_native#10/);
+  assert.match(inFlightHtml, /checker/);
+  assert.match(inFlightHtml, /CI waiting in parallel/);
+  assert.match(ciHtml, /nickweseman\/lift_log_native#9/);
+  assert.match(ciHtml, /checker running/);
+  assert.match(ciHtml, /iOS: pending/);
+}
+
 const tests = [
   ["poll interval registered", testPollIntervalRegistered],
   ["visibility/focus fetch immediately", testVisibilityAndFocusFetchImmediately],
@@ -162,6 +211,7 @@ const tests = [
   ["missing asset version no reload", testMissingAssetVersionDoesNotReload],
   ["unsaved edits survive and defer reload", testUnsavedSelectorEditsSurvivePollAndDeferReload],
   ["scroll preserved", testScrollPreservedAcrossPoll],
+  ["parallel checker and CI both visible", testParallelCheckerAndCiBothVisible],
 ];
 
 let failed = 0;
