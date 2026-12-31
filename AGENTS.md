@@ -3,8 +3,10 @@
 Maker-Checker Agent System (`makerchecker.nickweseman.com`, repo `nickweseman/makerchecker`).
 Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
-## Status (as of 2026-12-30)
+## Status (as of 2026-12-31)
 
+- **Quota cards show Weekly first (2026-12-31):** `renderQuota()` in `dashboard/static/app.js` puts the weekly window on top of every card, then session/5h, whatever order the provider reports. Display only; `state.json` and the API keep provider order. Grok reports only a weekly window, so its card has one bar.
+  - **Verified:** 170/170 Python tests, including 11/11 checks in `tests/test_dashboard_refresh.mjs` (the new one fails without the fix). **Not verified:** Edge.
 - **Build-only artifact delivery gate, CI-only round-cap guardrail, and Needs Nick visibility (2026-12-30, `d804fe2`): DASHBOARD LIVE since 2026-12-30 22:15 Central; RUNNER QUEUED TO SELF-UPDATE WHEN IDLE.**
   - Why: on `lift_log_native#9` (PR #10), `ios.yml` bundled IPA packaging and simulator tests in one workflow, simulator starvation killed the IPA, checker DEFECTed for missing CI evidence with no code defects, the 3-round cap flipped PR #10 to `needs-nick`, and `needs-nick` items vanished from the dashboard/queue.
   - **Native repo workflow split (`lift_log_native` `master` `46c280a`, `body_tracker_native` `ci-build` `c4e215d`):** extracted dedicated `IPA Build` (`.github/workflows/ipa-build.yml`, with `workflow_dispatch` build-only trigger, zero simulator/UI tests) from simulator test workflows (`iOS Simulator Tests` in `ios.yml`, `iOS PR Tests` in `ipa-pr.yml`). `IPA Inspection` / `report-pr` run immediately after `IPA Build` without waiting on simulator tests.

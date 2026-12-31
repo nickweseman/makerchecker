@@ -265,6 +265,32 @@ async function testNeedsNickAndSeparateCiLanesRendered() {
   assert.match(ciHtml, /iOS Simulator Tests: real/);
 }
 
+async function testQuotaCardsShowWeeklyFirst() {
+  const win = (name) => ({ name, remaining_pct: 80, threshold_pct: 15, ok: true, reset_time: "2027-01-03T12:00:00Z" });
+  const payloads = {
+    claude: ["session", "weekly"],
+    "agy:one@example.com": ["weekly", "5h"],
+    "agy:two@example.com": ["5h", "weekly"],
+    "agy:three@example.com": ["weekly", "5h"],
+    grok: ["weekly"],
+  };
+  const agents = Object.keys(payloads);
+  const byAgent = (fn) => Object.fromEntries(agents.map((a) => [a, fn(a)]));
+  const page = await bootDashboard({
+    stateImpl: async () =>
+      sampleState({
+        valid_agents: agents,
+        urgency_order: agents,
+        accounts: byAgent((a) => ({ label: a, provider: a.split(":")[0], clock_note: "", severity: "info" })),
+        quotas: byAgent((a) => ({ ok: true, checked_at: "2026-12-30T23:40:00Z", windows: payloads[a].map(win) })),
+        quota_status: byAgent(() => ({ age_seconds: 60, stale: false, never_checked: false })),
+      }),
+  });
+  const cards = page.elements.get("quotaGrid").innerHTML.split('<div class="quota-windows').slice(1);
+  const shown = cards.map((card) => [...card.matchAll(/quota-window-label">([^<]+)</g)].map((m) => m[1]));
+  assert.deepEqual(shown, [["weekly", "session"], ["weekly", "5h"], ["weekly", "5h"], ["weekly", "5h"], ["weekly"]]);
+}
+
 const tests = [
   ["poll interval registered", testPollIntervalRegistered],
   ["visibility/focus fetch immediately", testVisibilityAndFocusFetchImmediately],
@@ -276,6 +302,7 @@ const tests = [
   ["scroll preserved", testScrollPreservedAcrossPoll],
   ["parallel checker and CI both visible", testParallelCheckerAndCiBothVisible],
   ["needs-nick and separate CI lanes rendered", testNeedsNickAndSeparateCiLanesRendered],
+  ["quota cards show weekly first", testQuotaCardsShowWeeklyFirst],
 ];
 
 let failed = 0;

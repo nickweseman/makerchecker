@@ -452,7 +452,10 @@
     if (info.never_checked || !q) {
       return `<div class="quota-never">Never checked</div>${error}`;
     }
-    const windowsHtml = (q.windows || [])
+    // Weekly always first: providers report their windows in different orders.
+    const isWeekly = (w) => String(w.name || "").toLowerCase() === "weekly";
+    const windowsHtml = [...(q.windows || [])]
+      .sort((a, b) => isWeekly(b) - isWeekly(a))
       .map((w) => {
         const pct = Math.max(0, Math.min(100, Number(w.remaining_pct) || 0));
         const thresh = Math.max(0, Math.min(100, Number(w.threshold_pct) || 0));
