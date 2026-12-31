@@ -6,7 +6,7 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 ## Status (as of 2026-12-31)
 
 - **Watched Repositories starts closed (requested by Nick 2026-12-31).** The card shows only the repo count; a click opens the add form and the list. It stays open through refreshes and closes again on a page reload. A repo's setup errors are only visible while it is open. Checked in the built-in Chromium, not in Edge.
-- **"Recently Completed" card at the bottom of the dashboard (requested by Nick 2026-12-31): LIVE since 2026-12-31 15:18 Central (`d26b70f`).** The runner updated itself and filled the list with 20 merges. Not yet seen: a new merge being added.
+- **"Recently Completed" card at the bottom of the dashboard (requested by Nick 2026-12-31): LIVE since 2026-12-31 15:18 Central (`d26b70f`).** The runner updated itself and filled the list with 20 merges. The first new merge, `lift_log_native` PR 27, was added with its maker, checker and passed checks.
   - Shows the last 20 PRs the runner merged, newest first: link, title, merge time, maker and checker, and how the checks on the default branch ended.
   - `state["completed"]` (`MAX_COMPLETED` in `runner/upkeep.py`), written by `_watch_merge` and kept up to date by `_poll_merges`. `_fill_completed` fills it once per PC from the `auto_merge` lines in `runner.jsonl`, with titles from GitHub (about 16 s). Those older rows name no accounts.
   - **Limit:** a PR merged by hand is not listed. `/api/state` has the list; the MCP tools do not.
@@ -408,7 +408,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - **Confirm escalation email arrival:** Cloudflare accepted the 2026-12-30 sends (`escalation_email_sent`). Call it working only when Nick says they are in the inbox.
 - **Watch the first live upkeep events** (since 2026-12-31) in `runner.jsonl`: `result_reused`, `audit_repaired`, and a `triage` slot. `lift_log_native` PR 5 is under "Needs a look" because its issue is closed: Nick closes it or reopens the issue.
 - **Watch hunt4332yes for another `Eligibility check failed`** in `runner.jsonl`. If it comes back, note whether Antigravity is open. If it fails with Antigravity closed, untick "In rotation pool" on its dashboard card; that sticks.
-- **At wrap-up (2026-12-31 14:50 Central)** `lift_log_native` PR 27 was with a Grok maker, with 2 extra rounds from Muse. Its issue 21 ends with "No Grok", which the runner does not understand; Nick said on 2026-12-31 that Grok is fine for this PR. Nothing was in `needs-nick`.
+- **At wrap-up (2026-12-31 15:45 Central)** nothing was queued, running, in `needs-nick` or under "Needs a look". `lift_log_native` PR 27 is merged and its checks on `master` passed.
 - **Watch for the first accepted live second opinion** since the code-block fix (`715492c`): a `second_opinion` event in `runner.jsonl`.
 - **Leftover, safe to remove:** worktree `.claude/worktrees/hunt` and its local branch `feat/fourth-agy-account`; everything is in `master`.
 - **Leftover, safe to remove:** worktree `.claude/worktrees/completed` and its local branch `feat/recently-completed`; everything is in `master`.
