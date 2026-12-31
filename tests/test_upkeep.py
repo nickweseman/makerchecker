@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import unittest
 from unittest import mock
@@ -426,9 +427,47 @@ class TestAudit(UpkeepCase):
 
 
 class TestAfterMerge(UpkeepCase):
-    def merge(self) -> None:
+    def completed(self) -> list[tuple]:
+        return [(c["number"], c["title"], c["checks"], c["maker"], c["checker"]) for c in self.eng.state["completed"]]
+
+    def test_merged_item_is_listed_as_completed_with_its_checks(self) -> None:
+        self.merge(locked_assignment={"maker": "grok", "checker": "claude"})
+        self.assertEqual(self.completed(), [(2, "T2", "watching", "grok", "claude")])
+        self.by_sha["m" * 40] = [check("build")]
+        self.tick()
+        self.assertEqual(self.completed(), [(2, "T2", "verified", "grok", "claude")])
+
+    def test_fast_lane_item_names_no_checker(self) -> None:
+        self.merge(is_fast_lane=True, locked_assignment={"maker": "grok", "checker": "claude"})
+        self.assertEqual(self.completed(), [(2, "T2", "watching", "grok", None)])
+
+    def test_completed_list_starts_from_the_log_once_and_stays_short(self) -> None:
+        for n in range(100, 126):
+            self.gh.add(A, n, "pr")
+            self.gh.items[(A, n)]["state"] = "MERGED"
+            self.eng._log(self.eng.state, "auto_merge", f"Squash-merging approved PR {A}#{n}")
+        self.gh.items[(A, 125)]["state"] = "OPEN"  # logged, but GitHub refused the merge
+        path = config.get_log_path(self.home)
+        lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        for i, line in enumerate(lines):
+            line["ts"] = f"2026-12-30T00:00:{i:02d}Z"
+        path.write_text("not json\n" + "\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+        self.eng._log(self.eng.state, "merge_verified", f"{A}#124: checks passed (x: y)")
+
+        real, self.gh.get_pr = self.gh.get_pr, mock.Mock(side_effect=RuntimeError("error connecting to api.github.com"))
+        self.eng._fill_completed(self.eng.state)
+        self.assertIsNone(self.eng.state["completed"])  # offline: tried again
+        self.gh.get_pr = real
+        self.eng._fill_completed(self.eng.state)
+        self.assertEqual([c[0] for c in self.completed()], list(range(124, 104, -1)))
+        self.assertEqual([c[2] for c in self.completed()][:2], ["verified", ""])
+
+        self.merge()
+        self.assertEqual([c[0] for c in self.completed()], [2, *range(124, 105, -1)])
+
+    def merge(self, **hist) -> None:
         self.item("approved")
-        self.eng.state["item_history"][KEY] = {"approved_sha": SHA}
+        self.eng.state["item_history"][KEY] = {"approved_sha": SHA, **hist}
         self.gh.merge_commit = lambda repo, n: "m" * 40
         self.gh.get_branch_sha = lambda repo, branch: self.head
         self.by_sha = {SHA: [check("build")]}

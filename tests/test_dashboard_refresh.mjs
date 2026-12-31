@@ -317,7 +317,23 @@ async function testAttentionListAndAnswerButtons() {
   assert.deepEqual(actions, [["park", "close"], ["needs-maker", "park", "close"], []]);
 }
 
+async function testRecentlyCompletedList() {
+  const item = { repo: "o/a", number: 7, title: "Add <b>", url: "https://example.test/7", merged_at: "2026-12-31T19:33:36Z" };
+  const page = await bootDashboard({
+    stateImpl: async () =>
+      sampleState({ completed: [{ ...item, checks: "verified", maker: "grok" }, { ...item, number: 6, checks: "" }] }),
+  });
+  const rows = page.elements.get("completedBox").innerHTML.split('class="queue-item"').slice(1);
+  assert.equal(rows.length, 2);
+  assert.match(rows[0], /o\/a#7[^]*Add &lt;b&gt;[^]*merged Dec 31[^]*maker [^]*checks passed/);
+  assert.doesNotMatch(rows[1], /pill|maker/);
+
+  const old = await bootDashboard(); // a dashboard or runner from before this list existed
+  assert.equal(old.elements.get("completedBox").innerHTML, "Nothing merged yet.");
+}
+
 const tests = [
+  ["recently completed list", testRecentlyCompletedList],
   ["attention list and answer buttons", testAttentionListAndAnswerButtons],
   ["poll interval registered", testPollIntervalRegistered],
   ["visibility/focus fetch immediately", testVisibilityAndFocusFetchImmediately],

@@ -9,12 +9,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import adapters, ci, git_ops, notify, urgency
-from .config import RunnerConfig, WatchedRepo, agent_family, utc_now_iso
+from .config import RunnerConfig, WatchedRepo, agent_family, get_log_path, utc_now_iso
 from .github_ops import is_connection_error
 from .state import item_key
 
@@ -45,6 +46,7 @@ MERGE_PENDING_SECONDS = 6 * 3600
 MERGE_RERUN_SECONDS = 15 * 60
 MAX_MERGE_RERUNS = 2
 MERGE_FORGET_SECONDS = 7 * 86400
+MAX_COMPLETED = 20  # merged items kept for the dashboard
 
 REMINDER_HOURS = 24
 REMINDER_FROM_HOUR = 8  # local time
@@ -490,7 +492,8 @@ class Upkeep:
 
     # --- after the merge ---
 
-    def _watch_merge(self, state: dict[str, Any], item: QueueItem, issue_number: int, base_sha: str, artifact_only: bool) -> None:
+    def _watch_merge(self, state: dict[str, Any], item: QueueItem, issue_number: int, base_sha: str, artifact_only: bool,
+                     agents: dict[str, str] | None = None) -> None:
         with self._lock:
             state.setdefault("merged", {})[item_key(item.repo, item.number)] = {
                 "repo": item.repo, "number": item.number, "issue_number": issue_number, "title": item.title,
@@ -498,13 +501,65 @@ class Upkeep:
                 "artifact_only": artifact_only, "status": "watching", "merged_at": utc_now_iso(), "since": utc_now_iso(),
                 "reruns": 0, "detail": "",
             }
+            if state.get("completed") is not None:  # else `_fill_completed` finds this merge in the log
+                state["completed"] = [{
+                    "repo": item.repo, "number": item.number, "title": item.title, "merged_at": utc_now_iso(),
+                    "url": f"https://github.com/{item.repo}/pull/{item.number}", "checks": "watching",
+                    "maker": (agents or {}).get("maker"), "checker": (agents or {}).get("checker"),
+                }, *state["completed"]][:MAX_COMPLETED]
+            self._persist(state)
+
+    def _fill_completed(self, state: dict[str, Any]) -> None:
+        """Once per PC: start the list of completed items with the merges already in the audit log."""
+        if state.get("completed") is not None:
+            return
+        results = {"merge_verified": "verified", "merge_recovered": "verified", "merge_no_checks": "no_checks",
+                   "merge_failed_before": "failed_before", "merge_failed_checks": "failed"}
+        merged_at: dict[str, str] = {}
+        checks: dict[str, str] = {}
+        try:
+            lines = get_log_path(self.home).read_text(encoding="utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            lines = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+                event, message, ts = entry["event"], entry["message"], entry["ts"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            if event == "auto_merge":
+                merged_at[message.split()[-1]] = ts
+            elif event in results:
+                checks[message.split(": ")[0]] = results[event]
+        found: list[dict[str, Any]] = []
+        for key, ts in sorted(merged_at.items(), key=lambda kv: kv[1], reverse=True):
+            if len(found) == MAX_COMPLETED:
+                break
+            repo, number = key.rsplit("#", 1)
+            try:
+                pr = self.gh.get_pr(repo, int(number))
+            except Exception as exc:
+                if is_connection_error(str(exc)):
+                    return  # tried again on the next poll
+                continue  # for example a deleted repo
+            if pr.get("state") == "MERGED":  # the log line is written just before the merge, which can still fail
+                watching = "watching" if key in (state.get("merged") or {}) else ""
+                found.append({"repo": repo, "number": int(number), "title": str(pr.get("title") or ""), "merged_at": ts,
+                              "url": f"https://github.com/{repo}/pull/{number}", "checks": checks.get(key, watching),
+                              "maker": None, "checker": None})
+        with self._lock:
+            state["completed"] = found
             self._persist(state)
 
     def _poll_merges(self, state: dict[str, Any]) -> None:
         for key, m in list(state.setdefault("merged", {}).items()):
             try:
-                if self._check_merge(state, key, m):
-                    with self._lock:
+                done = self._check_merge(state, key, m)
+                with self._lock:
+                    for c in state.get("completed") or []:
+                        if item_key(c["repo"], c["number"]) == key:
+                            c["checks"] = "no_checks" if done and m["status"] == "watching" else m["status"]
+                    if done:
                         state["merged"].pop(key, None)
             except Exception as exc:
                 self._log(state, "error", f"Could not check the result of merging {key} (will retry): {exc}")
@@ -519,6 +574,7 @@ class Upkeep:
             head = self.gh.get_branch_sha(repo, self.gh.get_default_branch(repo)) or ""
             if ci.evaluate_checks(self.gh, repo, head, artifact_only=m["artifact_only"]).outcome == "green":
                 self._log(state, "merge_recovered", f"{key}: the default branch passes its checks again")
+                self._set(m, status="verified")
                 return True
             return _age(m["merged_at"]) > MERGE_FORGET_SECONDS
         if not m["sha"]:
@@ -528,6 +584,7 @@ class Upkeep:
         result = ci.evaluate_checks(self.gh, repo, m["sha"], artifact_only=m["artifact_only"])
         if result.outcome == "green":
             self._log(state, "merge_verified", f"{key}: checks passed on the default branch after the merge ({result.detail})", sha=m["sha"])
+            self._set(m, status="verified")
             return True
         if result.outcome == "none":
             if _age(m["since"]) < MERGE_NO_CHECKS_SECONDS:
@@ -543,6 +600,7 @@ class Upkeep:
                 before = ci.evaluate_checks(self.gh, repo, m["base_sha"], artifact_only=m["artifact_only"])
                 if before.outcome == "real" and before.detail == result.detail:
                     self._log(state, "merge_failed_before", f"{key}: {result.detail}, the same as before this merge")
+                    self._set(m, status="failed_before")
                     return True
             self._merge_failed(state, key, m, result.detail)
             return False

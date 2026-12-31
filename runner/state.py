@@ -40,6 +40,7 @@ def default_state() -> dict[str, Any]:
         "quota_refresh": {},  # last refresh-all: started_at, completed_at, pending accounts, restore_to
         "audit": {},  # last check that nothing is lost: when, what it found, what it repaired
         "merged": {},  # merged PRs whose checks on the default branch are still watched, or failed
+        "completed": None,  # last merged items, newest first; None until filled once from the audit log
         "attention": [],  # open items that are stuck, lost or set aside, shown on the dashboard
         "alerts": {},  # reminder and post-merge emails already sent
         "escalation_emails": {},  # enabled_since, and per item: which needs-nick labeling was emailed

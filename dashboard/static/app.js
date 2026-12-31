@@ -334,6 +334,15 @@
     after_merge: "failed after merge",
   };
 
+  // Checks on the default branch after the merge
+  const COMPLETED_CHECKS = {
+    watching: ["checks running", "pill-running"],
+    verified: ["checks passed", "pill-ok"],
+    no_checks: ["no checks", "pill-muted"],
+    failed_before: ["was already failing", "pill-warn"],
+    failed: ["checks failed", "pill-err"],
+  };
+
   const ACTION_BUTTONS = {
     "needs-maker": ["btn-primary", "Flip → needs-maker"],
     "needs-checker": ["btn-secondary", "Flip → needs-checker"],
@@ -960,6 +969,33 @@
 
     // Audit Log
     renderLogs();
+
+    // Recently completed
+    const completed = st.completed || [];
+    if ($("completedBox")) {
+      $("completedBox").className = completed.length ? "watched-list" : "empty-state";
+      $("completedBox").innerHTML = completed.length
+        ? completed
+            .map((c) => {
+              const [checkText, checkCls] = COMPLETED_CHECKS[c.checks] || [];
+              const agents = [c.maker && `maker ${agentLabel(c.maker)}`, c.checker && `checker ${agentLabel(c.checker)}`];
+              const meta = [`merged ${formatCentralTime(c.merged_at || "", true)}`, ...agents].filter(Boolean).join(" · ");
+              return `
+            <div class="queue-item">
+              <div>
+                <div>
+                  <a class="gh-link" href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(c.repo)}#${escapeHtml(c.number)}</a>
+                  <span class="muted"> · </span>
+                  <span>${escapeHtml(c.title)}</span>
+                </div>
+                <div class="small muted">${escapeHtml(meta)}</div>
+              </div>
+              ${checkText ? `<span class="pill ${checkCls} pill-xs">${escapeHtml(checkText)}</span>` : ""}
+            </div>`;
+            })
+            .join("")
+        : "Nothing merged yet.";
+    }
 
     if (typeof window.scrollTo === "function") window.scrollTo(scrollX, scrollY);
     if ($("logBox")) $("logBox").scrollTop = logTop;

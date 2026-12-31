@@ -5,6 +5,11 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-31)
 
+- **"Recently Completed" card at the bottom of the dashboard (requested by Nick 2026-12-31).**
+  - Shows the last 20 PRs the runner merged, newest first: link, title, merge time, maker and checker, and how the checks on the default branch ended.
+  - `state["completed"]` (`MAX_COMPLETED` in `runner/upkeep.py`), written by `_watch_merge` and kept up to date by `_poll_merges`. `_fill_completed` fills it once per PC from the `auto_merge` lines in `runner.jsonl`, with titles from GitHub (about 16 s). Those older rows name no accounts.
+  - **Limit:** a PR merged by hand is not listed. `/api/state` has the list; the MCP tools do not.
+  - **Verified:** 266/266 tests, and the page with a copy of the real log in the built-in Chromium, desktop and phone width. **Not verified:** Edge.
 - **Final lines inside a code block are now read (approved by Nick 2026-12-31).**
   - Why: `lift_log_native` PR 27 hit the 3-round cap on real defects. Grok's second opinion was `TRIAGE: MAKER` with instructions, twice, but in a code block as `TRIAGE.md` shows it. The last line was the closing fence, so both answers were thrown away and the PR went to Nick.
   - `_last_non_empty_line` in `runner/adapters.py` skips a closing fence, for second opinions, verdicts and maker statuses alike. Any other text after the final line still makes it invalid.
@@ -387,7 +392,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `ci.py`, `selfupdate.py`, `secrets_store.py`, `accounts.py`, `quota.py`, `urgency.py`, `notify.py`, `upkeep.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
 - `dashboard/`: Phase 4 loopback dashboard + MCP + OAuth 2.1 (`server.py`, `mcp.py`, `oauth.py`, `watch.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
 - `scripts/`: PowerShell launchers and Task Scheduler installer (`run_dashboard.ps1`, `run_runner.ps1`, `install_tasks.ps1`).
-- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py`, `test_escalation_email.py`, `test_ops.py`, `test_bugfixes.py`, `test_grok.py`, `test_upkeep.py`, `test_attention_dashboard.py`, `test_fourth_agy_account.py`, plus the dashboard JS harness `test_dashboard_refresh.mjs` / `dashboard_refresh_harness.mjs` — `python -m unittest discover -s tests -v`).
+- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py`, `test_escalation_email.py`, `test_ops.py`, `test_bugfixes.py`, `test_grok.py`, `test_upkeep.py`, `test_attention_dashboard.py`, `test_fourth_agy_account.py`, plus the dashboard JS harness `test_dashboard_refresh.mjs` / `dashboard_refresh_harness.mjs` — `python -m unittest discover -s tests -t . -v`; without `-t .` two files fail to import).
 
 ## Decided: do not raise again
 
@@ -405,6 +410,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - **At wrap-up (2026-12-31 14:50 Central)** `lift_log_native` PR 27 was with a Grok maker, with 2 extra rounds from Muse. Its issue 21 ends with "No Grok", which the runner does not understand; Nick said on 2026-12-31 that Grok is fine for this PR. Nothing was in `needs-nick`.
 - **Watch for the first accepted live second opinion** since the code-block fix (`715492c`): a `second_opinion` event in `runner.jsonl`.
 - **Leftover, safe to remove:** worktree `.claude/worktrees/hunt` and its local branch `feat/fourth-agy-account`; everything is in `master`.
+- **Leftover, safe to remove:** worktree `.claude/worktrees/completed` and its local branch `feat/recently-completed`; everything is in `master`.
 - **Watch for the first live compile-error return** (since 2026-12-31): `ci_failed` on an app PR whose failing job is a test job, with the compiler error in the comment.
 - **Watch for the first live takeover with Antigravity open** (since 2026-12-31): `account_rotated` or `account_claimed` naming Antigravity or `gui`, followed by a session on the logged-in account.
 

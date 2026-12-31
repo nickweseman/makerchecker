@@ -1030,8 +1030,11 @@ class RunnerEngine(Upkeep):
                 base_sha = self.gh.get_branch_sha(item.repo, self.gh.get_default_branch(item.repo)) or ""
             except Exception:
                 base_sha = ""  # only used to tell whether the default branch was already failing
+            agents = dict(hist.get("locked_assignment") or {})
+            if hist.get("is_fast_lane"):
+                agents.pop("checker", None)  # it was never used
             self.gh.squash_merge(item.repo, item.number, head)
-            self._watch_merge(state, item, linked_issue or item.number, base_sha, artifact_only)
+            self._watch_merge(state, item, linked_issue or item.number, base_sha, artifact_only, agents)
             with self._lock:
                 state.get("item_history", {}).pop(hist_key, None)
                 state.get("parked", {}).pop(hist_key, None)
@@ -3006,6 +3009,7 @@ class RunnerEngine(Upkeep):
             self._log(state, "extra_rounds_applied", f"Applied extra round grants to: {grants_applied}")
         self._restore_login(state)
         self.refresh_quotas_if_due(config, state)
+        self._fill_completed(state)
 
         entries, polled = self._poll_repos(config, state)
         with self._lock:  # forget quota/GUI waits of items that are no longer labeled, and ci_blocked items re-queued

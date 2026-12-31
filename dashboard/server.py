@@ -317,6 +317,7 @@ class DashboardApp:
                 "last_assigned": st.get("last_assigned"),
                 "needs_nick": raw_needs_nick,
                 "attention": attention,
+                "completed": st.get("completed") or [],
                 "queue": st.get("queue") or [],
                 "parked": st.get("parked") or {},
                 "quotas": quotas_merged,
