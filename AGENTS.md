@@ -10,16 +10,18 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
   - `_last_non_empty_line` in `runner/adapters.py` skips a closing fence, for second opinions, verdicts and maker statuses alike. Any other text after the final line still makes it invalid.
   - The second try of a second opinion uses another account if one is free. `second_opinion_failed` and `session_retry` now log the end of the answer (`response_tail`).
   - **Verified:** 263/263 tests, 4 of them new. **Not verified:** a live second opinion that is accepted.
-- **Fourth Antigravity account, `agy:hunt4332yes@gmail.com` (requested by Nick 2026-12-31): the code is live (`3786fb2`), but GOOGLE REFUSES THE ACCOUNT since 2026-12-31 14:46 Central.** $9.99 x 2 promo, expires 2027-02-28.
+- **Fourth Antigravity account, `agy:hunt4332yes@gmail.com` (requested by Nick 2026-12-31): LIVE (`3786fb2`), and working again since 2026-12-31 14:52 Central after a short refusal by Google.** $9.99 x 2 promo, expires 2027-02-28.
   - `runner/config.py`: added to `VALID_AGENTS` before `grok`. `ACCOUNT_EXPIRES_ON` now uses account names as keys instead of positions in `VALID_AGENTS`; the other dates did not change.
   - `POOL_MIGRATIONS` in `runner/config.py` replaces the grok-only code in `load_config`: each account listed there joins an existing `agent_pool` once, and removing it from the pool later sticks. **For the next new account, add it there too.**
   - `dashboard/server.py`: `ACCOUNT_METADATA` entry. `maker-checker-spec.md`: account lists.
   - Everything else follows `VALID_AGENTS` and needed no change: dashboard page, MCP choices, quota refresh, rotation and urgency. Each was read, and most are covered by the new tests.
   - **Verified:** 259/259 tests; 8 new ones in `tests/test_fourth_agy_account.py`. Its saved login exists in Windows Credential Manager and belongs to that email.
   - **Verified live 2026-12-31 14:36 Central:** `get_status` lists it in `valid_agents` and `agent_pool`. A full refresh switched from it to each other agy account and back to it, and read its quota (weekly 99.9%).
-  - **The refusal:** its first session (maker on `lift_log_native` PR 27) failed after 9 seconds. `agy usage` now gives `Eligibility check failed: Client is not eligible for Gemini Code Assist for individuals. Client does not support Google TOS.` Checked again at wrap-up with the same result, on its own active login. The cause is not known. It had passed a quota check at 14:36.
+  - **The refusal:** its first session (maker on `lift_log_native` PR 27, 14:46) failed after 9 seconds, and a check at 14:49 failed too: `Eligibility check failed: Client is not eligible for Gemini Code Assist for individuals. Client does not support Google TOS.`
+  - **Possible cause, not proven: Antigravity open on the same account.** It was open at the 14:49 failure, and closed when checks passed at 14:36 and 14:52. Whether it was open at 14:46 is not known.
+  - After Nick closed it, a full refresh passed for every agy account (trumpernickel2 is only low), and a one-word prompt on hunt4332yes was answered.
   - **Effect:** the runner moved that maker on to Grok. An account that fails its check is skipped, so nothing gets stuck, but figures under 15 minutes old can still let one session start and fail.
-  - **Not verified:** any finished session on it, whether the other agy accounts are refused too (not checked since 14:36), and its card in Edge.
+  - **Not verified:** a finished maker or checker session on it, and its card in Edge.
   - **Gotcha when adding an account:** the first new process to start writes the account into `config.json`, and a process still on the old code then rejects the whole file. The runner updates itself when no session is running, but the dashboard does not, so the dashboard and its MCP tools fail with `Invalid agent_pool entry` until `MakerChecker-Dashboard` is rerun. Checked by running the old code on a migrated config.
 - **Five changes against stuck, lost and needlessly escalated items (approved by Nick 2026-12-31): LIVE on the laptop.** How they work: "Upkeep" below.
   - Why: a review with nine simulated failures found that one network drop or one failed session could end in `needs-nick`, that an item without a label was never seen again, and that nothing looked at `master` after a merge.
@@ -399,8 +401,8 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - **Waiting on Nick:** a warranty test capture (proves the confirmation email), and whether to use a D1-only token for the three Pages apps (see "Maker Cloudflare login").
 - **Confirm escalation email arrival:** Cloudflare accepted the 2026-12-30 sends (`escalation_email_sent`). Call it working only when Nick says they are in the inbox.
 - **Watch the first live upkeep events** (since 2026-12-31) in `runner.jsonl`: `result_reused`, `audit_repaired`, and a `triage` slot. `lift_log_native` PR 5 is under "Needs a look" because its issue is closed: Nick closes it or reopens the issue.
-- **Fix the hunt4332yes account or take it out of rotation:** see the refusal under Status. Nick checks in Antigravity whether the account can send a prompt. Until it works, untick "In rotation pool" on its dashboard card; that sticks. Then confirm that the other agy accounts still pass a quota refresh.
-- **At wrap-up (2026-12-31 14:50 Central)** `lift_log_native` PR 27 was with a Grok maker, with 2 extra rounds from Muse. Its issue 21 ends with "No Grok", which the runner does not understand; Nick decides whether that matters here. Nothing was in `needs-nick`.
+- **Watch hunt4332yes for another `Eligibility check failed`** in `runner.jsonl`. If it comes back, note whether Antigravity is open. If it fails with Antigravity closed, untick "In rotation pool" on its dashboard card; that sticks.
+- **At wrap-up (2026-12-31 14:50 Central)** `lift_log_native` PR 27 was with a Grok maker, with 2 extra rounds from Muse. Its issue 21 ends with "No Grok", which the runner does not understand; Nick said on 2026-12-31 that Grok is fine for this PR. Nothing was in `needs-nick`.
 - **Watch for the first accepted live second opinion** since the code-block fix (`715492c`): a `second_opinion` event in `runner.jsonl`.
 - **Leftover, safe to remove:** worktree `.claude/worktrees/hunt` and its local branch `feat/fourth-agy-account`; everything is in `master`.
 - **Watch for the first live compile-error return** (since 2026-12-31): `ci_failed` on an app PR whose failing job is a test job, with the compiler error in the comment.
