@@ -4,14 +4,30 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import NO_WINDOW, STATE_LABELS
+from .config import HOLD_LABELS, NO_WINDOW, STATE_LABELS
+
+
+# The request never reached GitHub, so any command may be sent again
+_NOT_SENT_RE = re.compile(
+    r"error connecting to|dial tcp|no such host|connection refused|network is unreachable|TLS handshake", re.IGNORECASE
+)
+# The answer was lost: safe to repeat only what gives the same result twice
+_NO_ANSWER_RE = re.compile(r"HTTP 50[0234]|\bEOF\b|connection reset|forcibly closed|i/o timeout|timed out", re.IGNORECASE)
+RETRY_DELAYS = (2, 8, 20)  # seconds between tries of one GitHub command
+OFFLINE_SECONDS = 60  # after giving up, do not wait again for this long, so a poll without internet stays short
+
+
+def is_connection_error(text: str) -> bool:
+    return bool(_NOT_SENT_RE.search(text) or _NO_ANSWER_RE.search(text))
 
 
 def find_gh_exe() -> str:
@@ -52,7 +68,26 @@ class QueueItem:
 class GitHubClient:
     """Thin wrapper around the `gh` CLI (uses Nick's authenticated gh session)."""
 
+    _offline_until = 0.0
+
     def _run(self, args: list[str], timeout: int = 30, input_text: str = "") -> str:
+        """Run `gh`, and try again when the connection fails."""
+        repeatable = args[0] == "api" or (len(args) > 1 and args[1] in ("view", "list", "edit"))
+        for delay in (*RETRY_DELAYS, None):
+            try:
+                return self._run_once(args, timeout, input_text)
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                text = str(exc)
+                again = _NOT_SENT_RE.search(text) or (repeatable and _NO_ANSWER_RE.search(text))
+                if not again:
+                    raise
+                if delay is None or time.monotonic() < self._offline_until:
+                    self._offline_until = time.monotonic() + OFFLINE_SECONDS
+                    raise
+            time.sleep(delay)
+        raise AssertionError("unreachable")
+
+    def _run_once(self, args: list[str], timeout: int, input_text: str) -> str:
         proc = subprocess.run(
             [find_gh_exe(), *args],
             capture_output=True,
@@ -133,7 +168,7 @@ class GitHubClient:
         )
         for pr in json.loads(pr_raw or "[]"):
             labels = [lbl["name"] for lbl in pr.get("labels", [])]
-            if "needs-nick" in labels or "ci-blocked" in labels:
+            if HOLD_LABELS & set(labels):
                 continue
             action = next((l for l in ("approved", "needs-checker", "needs-maker") if l in labels), None)
             if not action:
@@ -172,7 +207,7 @@ class GitHubClient:
         )
         for iss in json.loads(issue_raw or "[]"):
             labels = [lbl["name"] for lbl in iss.get("labels", [])]
-            if "needs-nick" in labels or "ci-blocked" in labels:
+            if HOLD_LABELS & set(labels):
                 continue
             ts = self.get_label_applied_time(repo, int(iss["number"]), "needs-maker", str(iss.get("updatedAt", "")))
             items.append(
@@ -204,6 +239,30 @@ class GitHubClient:
             }
             for it in json.loads(raw or "[]")
         ]
+
+    def list_open_items(self, repo: str) -> list[dict[str, Any]]:
+        """Every open issue and PR, labeled or not, for the check that nothing is lost."""
+        items: list[dict[str, Any]] = []
+        for kind, fields in (("pr", "number,title,body,labels,url,headRefName"), ("issue", "number,title,body,labels,url")):
+            raw = self._run([kind, "list", "--repo", repo, "--state", "open", "--limit", "500", "--json", fields])
+            items += [
+                {
+                    "kind": kind,
+                    "number": int(it["number"]),
+                    "title": str(it.get("title") or ""),
+                    "body": str(it.get("body") or ""),
+                    "labels": [lbl["name"] for lbl in it.get("labels") or []],
+                    "url": str(it.get("url") or ""),
+                    "branch": str(it.get("headRefName") or ""),
+                }
+                for it in json.loads(raw or "[]")
+            ]
+        return items
+
+    def merge_commit(self, repo: str, pr_number: int) -> str:
+        """The commit a merged PR became on the default branch, or "" if GitHub does not show it yet."""
+        raw = self._run(["pr", "view", str(pr_number), "--repo", repo, "--json", "mergeCommit"])
+        return str((json.loads(raw).get("mergeCommit") or {}).get("oid") or "")
 
     def last_labeled_at(self, repo: str, number: int, label_name: str) -> str:
         """When the label was last put on, or "" if no such event. Unlike `get_label_applied_time`

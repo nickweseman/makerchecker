@@ -4,9 +4,14 @@ A runner that polls GitHub issues labeled `needs-maker`, has one AI agent implem
 
 ## Escalation emails
 
-The runner emails Nick once each time `needs-nick` is put on an open issue or PR in a watched repo, through Cloudflare Email Sending. It sends no other email.
+Emails go out through Cloudflare Email Sending:
 
-Settings are environment variables of the runner, read once when it starts:
+- once each time `needs-nick` is put on an open issue or PR in a watched repo, after a second agent has looked at the question
+- one reminder a day while something has waited for more than a day
+- once for each merge that broke the default branch
+- once when the runner has been quiet for 30 minutes (sent by the dashboard)
+
+Settings are environment variables of the runner and the dashboard, read once when each starts:
 
 | Variable | Needed | Meaning |
 |---|---|---|
@@ -20,7 +25,7 @@ If a needed one is missing, email is off and everything else works as usual. The
 
 **Token:** Cloudflare dashboard → My Profile → API Tokens → Create Token → Create Custom Token. Permission: Account, **Email Sending**, **Edit**. Account Resources: include only the one account.
 
-**Set them** as Windows user variables, then rerun the `MakerChecker-Runner` task. With the token on the clipboard, this stores it without showing it:
+**Set them** as Windows user variables, then rerun the `MakerChecker-Runner` and `MakerChecker-Dashboard` tasks. With the token on the clipboard, this stores it without showing it:
 
 ```powershell
 [Environment]::SetEnvironmentVariable('CLOUDFLARE_EMAIL_API_TOKEN', (Get-Clipboard -Raw).Trim(), 'User')

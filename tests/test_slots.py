@@ -79,7 +79,7 @@ class StatefulGitHub:
         with self.lock:
             for (r, n), it in self.items.items():
                 action = next((l for l in ("approved", "needs-checker", "needs-maker") if l in it["labels"]), None)
-                if r == repo and it["state"] == "OPEN" and action and "needs-nick" not in it["labels"]:
+                if r == repo and it["state"] == "OPEN" and action and not config.HOLD_LABELS & it["labels"]:
                     out.append(QueueItem(r, it["kind"], n, it["title"], it["body"], sorted(it["labels"]), action,
                                          it["at"], it["headRefName"]))
         return out
@@ -115,6 +115,26 @@ class StatefulGitHub:
         self.merge_pins.append(head_sha)
         self.merged.append((repo, number))
         self.items[(repo, number)]["state"] = "MERGED"
+
+    def list_needs_nick(self, repo: str) -> list[dict]:
+        return [{"number": n, "kind": it["kind"], "title": it["title"], "url": f"https://example.test/{r}/{n}"}
+                for (r, n), it in self.items.items()
+                if r == repo and it["state"] == "OPEN" and "needs-nick" in it["labels"]]
+
+    def last_labeled_at(self, repo: str, number: int, label: str) -> str:
+        return config.utc_now_iso()
+
+    def get_comments(self, repo: str, kind: str, number: int) -> list[dict]:
+        return self._view(repo, number)["comments"]
+
+    def list_open_items(self, repo: str) -> list[dict]:
+        with self.lock:
+            return [{"kind": it["kind"], "number": n, "title": it["title"], "body": it["body"], "labels": sorted(it["labels"]),
+                     "url": f"https://example.test/{r}/{n}", "branch": it["headRefName"]}
+                    for (r, n), it in self.items.items() if r == repo and it["state"] == "OPEN"]
+
+    def merge_commit(self, repo: str, pr_number: int) -> str:
+        return SHA
 
     def get_branch_sha(self, repo: str, branch: str) -> str:
         pr = self.find_open_pr_for_branch(repo, branch)
@@ -183,7 +203,7 @@ class EngineCase(unittest.TestCase):
 
     def write_config(self, **kw) -> None:
         cfg = config.RunnerConfig(
-            **{"maker": "claude", "checker": AGY1, "quota_refresh_minutes": 0,
+            **{"maker": "claude", "checker": AGY1, "quota_refresh_minutes": 0, "second_opinion": False,
                "watched_repos": [config.WatchedRepo(repo=r) for r in (A, B, C)], **kw}
         )
         self.assertEqual(cfg.validate(), [])
@@ -263,6 +283,11 @@ class EngineCase(unittest.TestCase):
         ev = threading.Event()
         self.hold_roles[(repo, role)] = ev
         return ev
+
+    def no_retry_wait(self) -> None:
+        """Pretend the wait before the last try is over."""
+        for hist in self.eng.state["item_history"].values():
+            hist["retry_after"] = ""
 
     def events(self, name: str) -> list[dict]:
         return [e for e in self.eng.logger.tail if e["event"] == name]
@@ -483,13 +508,15 @@ class TestSlots(EngineCase):
         self.assertEqual([s[0] for s in self.sessions], [AGY1])  # relaunched once, same account
         self.assertTrue(self.eng.agy.is_free_for(AGY2.split(":")[1]))
 
-    def test_failed_session_counts_as_one_interruption(self) -> None:
+    def test_failed_session_counts_as_one_interruption_and_escalates_after_three(self) -> None:
         self.gh.add(A, 1, "issue", "needs-maker")
         self.gh.add(A, 2, "pr", branch="mc/issue-1", body="Closes #1")
         real, self.eng.agent_runner = self.eng.agent_runner, mock.Mock(
             side_effect=lambda *a: (a[5](123), (_ for _ in ()).throw(RuntimeError("boom"))))
         self.tick()
         self.assertEqual(self.eng.state["item_history"][f"{A}#1"]["interruptions"], 1)
+        self.tick()
+        self.assertEqual(self.gh.labels(A, 1), {"needs-maker"})
         self.tick()
         self.assertEqual(self.gh.labels(A, 1), {"needs-nick"})
 
@@ -543,6 +570,7 @@ class TestAccountPool(EngineCase):
 
     def test_same_agy_account_shares_login_and_different_account_waits(self) -> None:
         self.write_config(maker=AGY2, checker="claude")
+        self.eng.state["repo_served"] = {A: 1, B: 2, C: 3}
         self.held(A, B, C)
         self.gh.add(A, 1, "issue", "needs-maker")
         self.gh.add(B, 2, "issue", "needs-maker")
@@ -844,7 +872,7 @@ class TestParallelSameRepoChecker(EngineCase):
     SHA2 = "b" * 40
 
     def test_checker_runs_in_parallel_with_same_repo_maker_and_merges_after_maker_finishes(self) -> None:
-        self.write_config(max_slots=3)
+        self.write_config(max_slots=3, max_open_prs_per_repo=0)
         maker_hold = self.held_role(A, "maker")
         self.gh.add(A, 24, "issue", "needs-maker")
         self.gh.add(A, 25, "issue", "needs-maker")
@@ -854,7 +882,7 @@ class TestParallelSameRepoChecker(EngineCase):
         # Poll 1: maker #24 starts in slot 1 (held), checker #10 starts in slot 2 in the SAME poll and approves!
         st = self.tick()
         self.assertEqual(self.max_writers_running[A], 1)
-        self.assertGreaterEqual(self.max_running[A], 2)
+        self.assertEqual([e["role"] for e in st["slots"].values()], ["maker"])  # still running
         self.assertEqual(self.gh.labels(A, 10), {"approved"})
         self.assertEqual(self.gh.merged, [])  # maker #24 still holds the repo write/merge lock
 
@@ -904,7 +932,7 @@ class TestParallelSameRepoChecker(EngineCase):
         self.settle()
 
     def test_merge_serializes_per_repo_with_checker_running_and_conflict_returns_to_maker(self) -> None:
-        self.write_config(max_slots=3)
+        self.write_config(max_slots=3, max_open_prs_per_repo=0)
         checker_hold = self.held_role(A, "checker")
         self.gh.add(A, 11, "issue")
         self.gh.add(A, 12, "pr", "needs-checker", branch="mc/issue-11", body="Closes #11")
@@ -932,7 +960,7 @@ class TestParallelSameRepoChecker(EngineCase):
         self.settle()
 
     def test_head_change_during_parallel_same_repo_checker_invalidates_verdict(self) -> None:
-        self.write_config(max_slots=3)
+        self.write_config(max_slots=3, max_open_prs_per_repo=0)
         maker_hold = self.held_role(A, "maker")
         checker_hold = self.held_role(A, "checker")
         self.gh.add(A, 24, "issue", "needs-maker")

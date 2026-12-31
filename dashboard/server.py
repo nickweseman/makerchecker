@@ -36,6 +36,9 @@ from runner.state import choose_next_assignment, load_state
 from .mcp import MCPDispatcher, is_allowed_origin
 from .oauth import AuthContext, OAuthProvider
 
+# Labels that would make an agent or the runner work on an item that was set aside
+PARK_REMOVES = {"needs-maker", "needs-checker", "needs-nick", "ci-blocked", "approved"}
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8895
 
@@ -205,6 +208,7 @@ class DashboardApp:
         self._live_quotas: dict[str, dict[str, Any]] = {}
         # repo -> background setup progress (labels_status, clone_status, errors); only repos added since startup
         self._repo_setup: dict[str, dict[str, Any]] = {}
+        self._resolved_attention: dict[str, str] = {}  # the same for the "Needs a look" list, by `since`
         self._resolved_needs_nick: dict[str, str] = {}  # "repo#num" -> parked_at resolved locally before next poll
         self._last_gui: accounts.GuiStatus | None = None
 
@@ -260,6 +264,11 @@ class DashboardApp:
                 if isinstance(n, dict)
                 and self._resolved_needs_nick.get(f"{n.get('repo')}#{n.get('number')}") != str(n.get("parked_at") or "")
             ]
+            attention = [
+                a for a in (st.get("attention") or [])
+                if isinstance(a, dict)
+                and self._resolved_attention.get(f"{a.get('repo')}#{a.get('number')}") != str(a.get("since") or "")
+            ]
             return {
                 "now": utc_now_iso(),
                 "accounts": ACCOUNT_METADATA,
@@ -288,6 +297,8 @@ class DashboardApp:
                     "quota_refresh_minutes": cfg.quota_refresh_minutes,
                     "burn_warning_pct_per_hour": cfg.burn_warning_pct_per_hour,
                     "grok_model": cfg.grok_model,
+                    "max_open_prs_per_repo": cfg.max_open_prs_per_repo,
+                    "second_opinion": cfg.second_opinion,
                 },
                 "same_model_warning": same_model_warning,
                 "next_assignment": next_pair,
@@ -297,6 +308,7 @@ class DashboardApp:
                 "ci_pending": st.get("ci_pending") or {},
                 "last_assigned": st.get("last_assigned"),
                 "needs_nick": raw_needs_nick,
+                "attention": attention,
                 "queue": st.get("queue") or [],
                 "parked": st.get("parked") or {},
                 "quotas": quotas_merged,
@@ -544,7 +556,7 @@ class DashboardApp:
         extra_rounds: int = 2,
         reason: str = "",
     ) -> dict[str, Any]:
-        """One-click action on a needs-nick item: flip to needs-maker/needs-checker, park, or close."""
+        """One-click action on a needs-nick or "needs a look" item: send it to an agent, set it aside, or close it."""
         if action not in ("needs-maker", "needs-checker", "park", "close"):
             raise ValueError("action must be 'needs-maker', 'needs-checker', 'park', or 'close'")
         if kind not in ("pr", "issue"):
@@ -569,6 +581,8 @@ class DashboardApp:
                 None,
             )
             parked_at = str((nn_entry or {}).get("parked_at") or "")
+            look = next((a for a in (st.get("attention") or [])
+                         if a.get("repo") == canonical_repo and a.get("number") == int(number)), {})
             if action in ("needs-maker", "needs-checker") and extra_rounds > 0:
                 grant_key = f"{canonical_repo}#{int(number)}"
                 for hkey, hval in (st.get("item_history") or {}).items():
@@ -593,7 +607,11 @@ class DashboardApp:
                 self.gh.comment(canonical_repo, kind, int(number), note)
             except Exception:
                 pass
-            for old_lbl in ("needs-nick", "ci-blocked"):
+            issue_number = int((nn_entry or {}).get("issue_number") or 0)
+            if reason.strip() and kind == "pr" and issue_number and issue_number != int(number):
+                # Agents read the owner's comments on the issue, so an answer has to be there as well
+                self.gh.comment(canonical_repo, "issue", issue_number, reason.strip())
+            for old_lbl in ("needs-nick", "ci-blocked", "parked"):
                 try:
                     self.gh.remove_label(canonical_repo, kind, int(number), old_lbl)
                 except Exception:
@@ -605,10 +623,11 @@ class DashboardApp:
                     self.gh.comment(canonical_repo, kind, int(number), f"Parked from Needs Nick: {reason.strip()}")
                 except Exception:
                     pass
-            try:
-                self.gh.remove_label(canonical_repo, kind, int(number), "needs-nick")
-            except Exception:
-                pass
+            self.gh.ensure_labels(canonical_repo)  # `parked` is newer than most watched repos
+            self.gh.add_label(canonical_repo, kind, int(number), "parked")  # first, so it is never without a label
+            data = (self.gh.get_pr if kind == "pr" else self.gh.get_issue)(canonical_repo, int(number))
+            for old_lbl in {str(lbl.get("name")) for lbl in data.get("labels") or []} & PARK_REMOVES:
+                self.gh.remove_label(canonical_repo, kind, int(number), old_lbl)
         elif action == "close":
             if reason.strip():
                 try:
@@ -623,6 +642,8 @@ class DashboardApp:
 
         with self._lock:
             self._resolved_needs_nick[f"{canonical_repo}#{int(number)}"] = parked_at
+            if look:
+                self._resolved_attention[f"{canonical_repo}#{int(number)}"] = str(look.get("since") or "")
         return self.get_dashboard_payload()
 
     def get_log_tail(self, limit: int = 50) -> list[dict[str, Any]]:

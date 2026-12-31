@@ -106,6 +106,15 @@ class FakeGitHub:
     def list_check_runs(self, repo: str, sha: str) -> list[dict]:
         return []
 
+    def get_branch_sha(self, repo: str, branch: str) -> str:
+        return ""
+
+    def merge_commit(self, repo: str, pr_number: int) -> str:
+        return ""
+
+    def list_open_items(self, repo: str) -> list[dict]:
+        return []
+
     def has_active_workflows(self, repo: str) -> bool:
         return False
 
@@ -380,7 +389,7 @@ class TestStateMachineGuardrails(unittest.TestCase):
             eng.run_once()  # Round 3 -> 3-round cap -> needs-nick
             self.assertEqual(gh.flips[-1], ("nickweseman/lift_log", "pr", 20, "needs-checker", "needs-nick"))
 
-    def test_unparseable_verdict_retries_once_then_needs_nick(self) -> None:
+    def test_unparseable_verdict_is_tried_three_times_then_needs_nick(self) -> None:
         item = QueueItem(
             repo="nickweseman/lift_log",
             kind="pr",
@@ -412,10 +421,16 @@ class TestStateMachineGuardrails(unittest.TestCase):
         ):
             eng.run_once()  # 1st unparseable -> retry (no label flip)
             self.assertEqual(gh.flips, [])
-            eng.run_once()  # 2nd unparseable -> needs-nick
+            eng.run_once()  # 2nd -> retry after a wait
+            eng.run_once()
+            self.assertEqual(gh.flips, [])
+            st = state.load_state(self.home)
+            st["item_history"]["nickweseman/lift_log#24"]["retry_after"] = ""
+            state.save_state(st, self.home)
+            eng.run_once()  # 3rd unparseable -> needs-nick
             self.assertEqual(gh.flips[-1], ("nickweseman/lift_log", "pr", 25, "needs-checker", "needs-nick"))
 
-    def test_crash_recovery_relaunch_once_then_escalate(self) -> None:
+    def test_crash_recovery_relaunches_twice_then_escalates(self) -> None:
         gh = FakeGitHub([])
         eng = self._make_engine(gh)
 
@@ -435,13 +450,13 @@ class TestStateMachineGuardrails(unittest.TestCase):
         self.assertEqual(st1["item_history"]["nickweseman/lift_log#30"]["interruptions"], 1)
         self.assertEqual(gh.added_labels, [])
 
-        # Simulate dead PID on 2nd interruption -> escalate to needs-nick
+        # Simulate dead PID on 3rd interruption -> escalate to needs-nick
         st1["in_flight"] = {
             "repo": "nickweseman/lift_log",
             "issue_number": 30,
             "pr_number": None,
             "pid": 9999999,
-            "interruptions": 1,
+            "interruptions": 2,
             "locked_assignment": {"maker": "claude", "checker": "agy:controlman756@gmail.com"},
         }
         state.save_state(st1, self.home)

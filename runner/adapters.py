@@ -21,8 +21,14 @@ _BATCH_BLOCKER_KIND_RE = re.compile(r"^(?:PR\s*)?#(\d+)\s+BLOCKER_KIND:\s*(CI_ON
 _MERGE_ORDER_RE = re.compile(r"^MERGE_ORDER:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 _BLOCKER_KIND_RE = re.compile(r"^BLOCKER_KIND:\s*(CI_ONLY|CONFLICT|CODE)\s*$", re.MULTILINE)
 _MAKER_STATUS_RE = re.compile(r"^MAKER_STATUS:\s*(READY|CI_PENDING|NEEDS-NICK)$")
+_TRIAGE_RE = re.compile(r"^TRIAGE:\s*(MAKER|CHECKER|NICK)$")
+_TRIAGE_FIELD_RE = re.compile(r"^(ANSWER|TOUCHES|QUESTION|OPTION):[ \t]*(.*)$", re.MULTILINE)
 _CI_RUNS_RE = re.compile(r"^CI_RUNS:\s*(.*)$", re.MULTILINE)
 GROK_CHECKER_DISALLOWED_TOOLS = "StrReplace,Write,Delete,EditNotebook"
+GUIDANCE_HEADING = (
+    "\n### Second Opinion on the Earlier Escalation\n\n"
+    "This question was already asked and answered. Follow the answer unless the issue or an owner comment contradicts it.\n\n"
+)
 MAX_COMMENT_CHARS = 12000  # owner comments per prompt; older ones are left out first
 
 _ARTIFACT_ISSUE_RE = re.compile(
@@ -103,7 +109,7 @@ class AgentRunResult:
 
 def load_role_prompt(role: str) -> str:
     root = get_repo_root()
-    filename = "MAKER.md" if role == "maker" else "CHECKER.md"
+    filename = {"maker": "MAKER.md", "triage": "TRIAGE.md"}.get(role, "CHECKER.md")
     return (root / filename).read_text(encoding="utf-8")
 
 
@@ -149,6 +155,8 @@ def build_maker_prompt(
     issue_comments: str = "",
     artifact_deliverable: bool = False,
     tests_gate: bool = False,
+    session_notice: str = "",
+    guidance: str = "",
 ) -> str:
     role_text = load_role_prompt("maker")
     parts = [
@@ -175,6 +183,10 @@ def build_maker_prompt(
     parts.append("\n### Issue Body\n\n" + (issue_body.strip() or "(empty)"))
     if issue_comments:
         parts.append("\n### Issue Comments from the Owner\n\n" + issue_comments)
+    if guidance:
+        parts.append(GUIDANCE_HEADING + guidance.strip())
+    if session_notice:
+        parts.append("\n### Previous Session\n\n" + session_notice.strip())
     if conflict_notice:
         parts.append("\n### Merge Conflict Notice\n\n" + conflict_notice.strip())
     if ci_notice:
@@ -198,6 +210,7 @@ def build_checker_prompt(
     issue_comments: str = "",
     artifact_deliverable: bool = False,
     tests_gate: bool = False,
+    guidance: str = "",
 ) -> str:
     role_text = load_role_prompt("checker")
     parts = [
@@ -220,6 +233,8 @@ def build_checker_prompt(
     parts.append("\n### Linked Issue Body\n\n" + (issue_body.strip() or "(empty)"))
     if issue_comments:
         parts.append("\n### Issue Comments from the Owner\n\n" + issue_comments)
+    if guidance:
+        parts.append(GUIDANCE_HEADING + guidance.strip())
     parts.extend([
         "\n### Pull Request Body\n\n" + (pr_body.strip() or "(empty)"),
     ])
@@ -279,10 +294,74 @@ def build_batch_checker_prompt(
         )
         if it.get("issue_comments"):
             parts.append(f"\n### Issue #{it['issue_number']} Comments from the Owner\n\n{it['issue_comments']}")
+        if it.get("guidance"):
+            parts.append(GUIDANCE_HEADING + str(it["guidance"]).strip())
         parts.extend([
             f"\n### Pull Request #{it['pr_number']} Body\n\n" + (str(it.get("pr_body") or "").strip() or "(empty)"),
         ])
     return "\n".join(parts) + "\n"
+
+
+def build_triage_prompt(
+    repo: str,
+    default_branch: str,
+    issue_number: int,
+    issue_title: str,
+    issue_body: str,
+    issue_comments: str,
+    pr_number: int | None,
+    pr_body: str,
+    asked_by: str,
+    reason: str,
+    details: str,
+    earlier_answer: str = "",
+) -> str:
+    parts = [
+        load_role_prompt("triage").strip(),
+        "\n---\n## Runtime Context\n",
+        f"- **Repository:** `{repo}`",
+        f"- **Default branch:** `{default_branch}`",
+        f"- **Issue:** `#{issue_number}` — {issue_title}",
+        f"- **Pull Request:** {f'`#{pr_number}`' if pr_number else 'none yet'}",
+        f"- **Stopped by:** {asked_by}",
+        "\n### Why It Stopped\n\n" + reason.strip(),
+    ]
+    if details.strip():
+        parts.append("\n### What the Agent Reported\n\n" + details.strip())
+    if earlier_answer:
+        parts.append("\n### Second Opinion Already Given Once\n\n" + earlier_answer.strip())
+    parts.append("\n### Issue Body\n\n" + (issue_body.strip() or "(empty)"))
+    if issue_comments:
+        parts.append("\n### Issue Comments from the Owner\n\n" + issue_comments)
+    if pr_body.strip():
+        parts.append("\n### Pull Request Body\n\n" + pr_body.strip())
+    return "\n".join(parts) + "\n"
+
+
+def parse_triage(text: str) -> dict[str, object] | None:
+    """The triage agent's decision, or None if it did not end with a valid `TRIAGE:` line.
+
+    Anything that touches money, data, scope, security or a credential goes to Nick, whatever it decided.
+    """
+    m = _TRIAGE_RE.match(_last_non_empty_line(text))
+    if not m:
+        return None
+    fields: dict[str, list[str]] = {}
+    for name, value in _TRIAGE_FIELD_RE.findall(text):
+        if value.strip():
+            fields.setdefault(name, []).append(value.strip())
+    answer = (fields.get("ANSWER") or [""])[-1]
+    touches = (fields.get("TOUCHES") or ["not stated"])[-1].strip("`. ").lower()
+    decision = m.group(1)
+    if decision != "NICK" and (touches != "none" or not answer):
+        decision = "NICK"
+    return {
+        "decision": decision,
+        "answer": answer,
+        "touches": touches,
+        "question": (fields.get("QUESTION") or [""])[-1],
+        "options": fields.get("OPTION", [])[:4],
+    }
 
 
 def parse_batch_verdicts(text: str) -> dict[int, str]:

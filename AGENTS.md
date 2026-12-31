@@ -5,6 +5,10 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-31)
 
+- **Five changes against stuck, lost and needlessly escalated items (approved by Nick 2026-12-31): PUSHED TO `master`.** The runner loads them at its next moment with no session running. How they work: "Upkeep" below.
+  - Why: a review with nine simulated failures found that one network drop or one failed session could end in `needs-nick`, that an item without a label was never seen again, and that nothing looked at `master` after a merge.
+  - **Verified:** 251/251 tests (with 12/12 page checks), the dashboard with made-up data in the built-in Chromium (desktop and phone width), and the lost-item check read-only on all 21 watched repos: it would have changed nothing and listed one item, `lift_log_native` PR 5.
+  - **Not verified:** a live second opinion, a live retry, a live after-merge failure, and any of the new emails.
 - **Merge conflicts and unfinished builds no longer use up review rounds (approved by Nick 2026-12-31): PUSHED TO `master`.** The runner loads it at its next moment with no session running.
   - Why: `lift_log_native` PR 18 went to `needs-nick` at the 3-round limit although round 3 found no bug in it: PR 17 had merged first and conflicted, and its IPA build was still queued.
   - **Before a review (`_not_reviewable` in `runner/loop.py`):** a `needs-checker` PR that GitHub reports as conflicting goes straight back to the maker, with no checker session and no round used. Once per commit, 5 times per item at most (`MAX_CONFLICT_RETURNS`); after that it is reviewed anyway. If GitHub does not know yet, the PR waits one poll.
@@ -200,24 +204,25 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 GitHub labels are unchanged and still drive everything. `runner/loop.py` polls on one thread; each agent session runs on its own slot thread.
 
 1. **Poll** (every 3 min, or 15 s after a session ends): recover, refresh quotas if due, watch CI, merge, fill free slots.
-2. **Order:** fast-lane first, then the repo served longest ago, then oldest label. `max_slots` (default 3) sessions at once, never two in one repo. A merge also waits for that repo's session to end, and one PR per repo merges per poll.
+2. **Order:** fast-lane first, then the repo served longest ago, then started work before new issues, then oldest label. `max_slots` (default 3) sessions at once, never two in one repo. A merge also waits for that repo's session to end, and one PR per repo merges per poll.
 3. **Maker ends with:**
    - `READY`: straight to `needs-checker` (or fast-lane tests, then `approved`).
    - `CI_PENDING`: the item moves from its slot to `ci_pending` in `state.json` in one write; label stays `needs-maker`. The runner watches the runs for the branch's current commit.
-   - `NEEDS-NICK`, error or timeout: `needs-nick`. The slot is freed and the worktree kept.
+   - `NEEDS-NICK`: `needs-nick`, then a second opinion. Error or timeout: tried again (see "Upkeep"). The slot is freed and the worktree kept.
 4. **CI watch outcomes** (`runner/ci.py`):
    - All runs green: comment, then `needs-checker` (fast lane: local tests in a slot, then `approved`).
    - A step failed, or a job hit its time limit: back to the maker with job, step and log excerpt, on the same branch. After `max_ci_fix_rounds` (default 5) failures in a row: `needs-nick`. The cap is an addition, to stop an endless loop.
    - No steps ran and "not acquired by Runner": `gh run rerun --failed`, 3 times per run, then `needs-nick` with the evidence.
    - "Higher priority waiting request" with no steps is **not** capacity: a newer run replaced it, so the newer one is followed.
-   - Anything else (cancelled by a person, runner lost): `needs-nick` with the evidence.
+   - Anything else (cancelled by a person, runner lost): re-run once, then `needs-nick` with the evidence.
+   - No runs at all after 15 minutes: no longer waited for.
    - Label pulled or item closed: the watch is dropped.
 5. **Accounts (explicit-first + rotation rule: Nick, 2026-12-30):** the first claim of an item honors the explicit assignment (`config.maker` / `config.checker`, with round-robin swapping applied via `choose_next_assignment`) whenever that agent is eligible (`ok`, or `busy` when not launching now) — even if another account has higher urgency, even if the explicit checker is the same model family, and even if the explicit agent is not in `agent_pool`. Only when the explicit agent is ineligible (`low`, `busy` when launching now, `gui`, `error`, or already taken by maker) does the runner fall back to the remaining `agent_pool` ranked by urgency (checker: other model family first, then most urgent; maker: most urgent). The pair is then locked for the item's later rounds. When a locked account fails its quota check (low or unreadable), the next agy account in `agent_pool` order that passes takes over at once and is locked instead (`account_rotated` in the log); it is never the item's other role. The same happens when Antigravity is open on another login (`gui`): only the logged-in agy account can take over. The item parks only when no account can start, and starts again as soon as one can. An account known to be low is not checked again before its reset, because each check switches the machine's login.
 6. **agy login is machine-wide** (`AgyLease` in `runner/accounts.py`): sessions on the same agy account may overlap; a different agy account waits until they end. So `agy` maker + `claude` checker gives the most parallelism.
 7. **Worktrees:** `C:\Users\nickw\makerchecker\worktrees\<owner>__<repo>\issue-<n>-maker` and `-checker`, made from the shared clone in `repos\`. They are per item, so a later round finds its files again. Removed on merge. Unsaved work found at the start of a round is moved to `issue-<n>-maker-preserved-<time>`, never deleted before the merge (this replaces the old "dirty clone -> `needs-nick`" stop).
-8. **Restart:** `slots`, `ci_pending`, `repo_served` and quotas are all in `state.json`. CI watches just continue. An agent still running from the old process keeps its slot and repo until it ends; then its round is relaunched once, and a second interruption goes to `needs-nick`.
+8. **Restart:** `slots`, `ci_pending`, `repo_served` and quotas are all in `state.json`. CI watches just continue. An agent still running from the old process keeps its slot and repo until it ends; then its round is relaunched, and a third interruption in a row goes to `needs-nick`.
 
-`config.json` keys added (all optional): `max_slots`, `agent_pool`, `max_ci_fix_rounds`, `quota_refresh_minutes` (0 = off, else 15 or more), `quota_refresh_requested_at` (written by the dashboard button), `burn_warning_pct_per_hour` (default 2). Config is re-read every poll.
+`config.json` keys added (all optional): `max_slots`, `agent_pool`, `max_ci_fix_rounds`, `quota_refresh_minutes` (0 = off, else 15 or more), `quota_refresh_requested_at` (written by the dashboard button), `burn_warning_pct_per_hour` (default 2), `max_open_prs_per_repo` (default 1), `second_opinion` (default true). Config is re-read every poll.
 
 `in_flight` in `state.json` and the API is now just the first slot, kept for older readers. Use `slots`.
 
@@ -233,12 +238,28 @@ GitHub labels are unchanged and still drive everything. `runner/loop.py` polls o
 - Tests about parking must limit `agent_pool` to the pair under test, or the pool picks another account instead.
 - The test modules are independent and can run at the same time, one process each.
 
+## Upkeep (since 2026-12-31)
+
+Code: `runner/upkeep.py`, mixed into `RunnerEngine`. The rule behind it: an open item always moves, waits for a stated reason, or is on the dashboard.
+
+- **Retries (`_retry_or_escalate`):** a failed or timed-out session, a missing `MAKER_STATUS` or verdict, or `READY` without a PR gets 3 tries, the last one after a wait. The account is changed unless the session timed out. The next session continues in the same worktree. A round that is cut off is started again twice (`MAX_INTERRUPTIONS`).
+- **Saved results:** a finished session's answer is stored in `item_history` → `saved_result` until its labels and comments are through. If GitHub was unreachable, only that part is repeated.
+- **GitHub calls** repeat themselves after a connection error. A comment or merge that may have arrived is not sent twice.
+- **Second opinion (`TRIAGE.md`):** each escalation by the runner or an agent first goes to another account, read-only. It answers from the issue or the repo (the item goes on, with the answer in the next prompt), or turns it into one question with options on the dashboard. Spending, deleting data and scope changes always go to Nick, and so does an unclear answer. At most two per item. The email waits for it, 6 hours at most. A `needs-nick` label that a person put on is left alone. Off switch: `second_opinion: false`.
+- **Lost items (`_audit`):** finds open items with no label or several, PRs whose issue is closed, and items that have not moved for too long. A missing or extra label is repaired on the second sighting, once per item. The rest is listed under "Needs a look" (`state["attention"]`, MCP `get_queue`).
+- **`ci-blocked`** items are re-run from time to time and go back to the checker when their build is green.
+- **After a merge (`_poll_merges`):** the merge commit's checks on the default branch are watched. A cancelled run is started again. A failure that was not there before the merge is listed and emailed once, until the branch is green again. No fix issue is opened.
+- **`parked` label:** what the dashboard's Park button sets. Nothing works on the item, and it stays listed. Before, Park removed the label and the item was invisible.
+- **One unfinished item per repo (`max_open_prs_per_repo`, default 1, 0 = no limit):** a new issue waits until the repo's open work is merged. Items held by `needs-nick`, `ci-blocked` or `parked` do not count, and `fast-lane` does not wait.
+- **Emails:** besides escalations, one reminder a day for what has waited more than a day, one per merge that broke the default branch, and one when the runner has been quiet for 30 minutes. The last comes from the dashboard (`dashboard/watch.py`), which now also needs the email variables; time asleep does not count.
+- **Handoff notes in the watched repos** go to `docs/changes/issue-<n>.md`, not `AGENTS.md`, because every open PR there edited the same lines and conflicted. This repo is not worked on by the runner, so its `AGENTS.md` is still updated in the same commit.
+
 ## Merge gate (since 2026-12-30)
 
 Code: `evaluate_checks` in `runner/ci.py`, `_ci_gate` in `runner/loop.py`. Why: on 2026-12-29 the runner merged on checker approval while iOS jobs on the PR head had failed.
 
 - Before merging, every check run on the PR's head commit (Actions and other apps, such as Cloudflare Pages) must have ended in success, neutral or skipped. The merge is pinned to that commit, so a later push cannot slip in.
-- **Still running:** waits. **Failed:** back to the maker with the log, and counts as a defect round (3 = `needs-nick`). **GitHub never started the job:** re-run, 3 times per run, then `needs-nick`. **Anything else** (cancelled by a person): `needs-nick`. **Checks unreadable:** no merge, retried next poll.
+- **Still running:** waits. **Failed:** back to the maker with the log, and counts as a defect round (3 = `needs-nick`). **GitHub never started the job:** re-run, 3 times per run, then `needs-nick`. **Anything else** (cancelled by a person): re-run once, then `needs-nick`. **GitHub refuses the merge** 5 times: `needs-nick`. **Checks unreadable:** no merge, retried next poll.
 - Jobs of a run that a newer run of the same workflow, event and branch replaced are ignored. A failed `continue-on-error` job does block.
 - No check runs: merges as before. If the repo has active workflows, it first waits 15 minutes for one to appear.
 - A failure that already exists on the default branch blocks too, so `lift_log_native` PRs stay blocked until its iOS workflow passes.
@@ -320,7 +341,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - The recipient and token are never logged. `RunnerEngine` sends nothing unless `alerts` is passed, so tests cannot send real mail on a PC where the variables are set.
 - **Changing a setting:** variables are read only at runner start. Set the Windows user variable, check that no session is running, then rerun `MakerChecker-Runner`. On 2026-12-30 the restarted task saw new user variables without signing out of Windows.
 - **Storing a token from the clipboard:** check that it looks like one first (about 53 characters, no spaces). On the first try the clipboard held other text, because something was copied after the token.
-- The dashboard does not use these settings and needs no restart for them.
+- Since 2026-12-31 the dashboard uses these settings too, for the "runner has gone quiet" email. After changing one, rerun both tasks.
 - The variables are per PC, so set them again on `home-pc` when moving there.
 - The charter reason is included when the newest comment has a paragraph saying it is outside, beyond or not within the charter. There is no separate field for it.
 
@@ -343,10 +364,11 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - `.github/PULL_REQUEST_TEMPLATE.md`: PR template with `Closes #<n>`, acceptance-criteria evidence bundle table, verification run, and maker checklist.
 - `MAKER.md`: Model-neutral Maker instructions (branch `mc/issue-<n>`, rebase, evidence bundle, escalation rules, final `MAKER_STATUS: READY|NEEDS-NICK` line).
 - `CHECKER.md`: Model-neutral Checker instructions (read-only verification, independent test run, `gh pr comment` review, exact final `VERDICT: APPROVED|DEFECTS|NEEDS-NICK` line).
-- `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `ci.py`, `selfupdate.py`, `secrets_store.py`, `accounts.py`, `quota.py`, `urgency.py`, `notify.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
-- `dashboard/`: Phase 4 loopback dashboard + MCP + OAuth 2.1 (`server.py`, `mcp.py`, `oauth.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
+- `TRIAGE.md`: Second-opinion instructions (read-only, final `TRIAGE: MAKER|CHECKER|NICK` line).
+- `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `ci.py`, `selfupdate.py`, `secrets_store.py`, `accounts.py`, `quota.py`, `urgency.py`, `notify.py`, `upkeep.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
+- `dashboard/`: Phase 4 loopback dashboard + MCP + OAuth 2.1 (`server.py`, `mcp.py`, `oauth.py`, `watch.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
 - `scripts/`: PowerShell launchers and Task Scheduler installer (`run_dashboard.ps1`, `run_runner.ps1`, `install_tasks.ps1`).
-- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py`, `test_escalation_email.py`, `test_ops.py`, `test_bugfixes.py`, `test_grok.py`, plus the dashboard JS harness `test_dashboard_refresh.mjs` / `dashboard_refresh_harness.mjs` — `python -m unittest discover -s tests -v`).
+- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py`, `test_escalation_email.py`, `test_ops.py`, `test_bugfixes.py`, `test_grok.py`, `test_upkeep.py`, `test_attention_dashboard.py`, plus the dashboard JS harness `test_dashboard_refresh.mjs` / `dashboard_refresh_harness.mjs` — `python -m unittest discover -s tests -v`).
 
 ## Decided: do not raise again
 
@@ -359,6 +381,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - **`maker-deploy` cannot read Workers logs or KV, or edit DNS.** An item that needs those (`index#3` A5 may) ends in `needs-nick` unless a synthetic test is accepted.
 - **Waiting on Nick:** a warranty test capture (proves the confirmation email), and whether to use a D1-only token for the three Pages apps (see "Maker Cloudflare login").
 - **Confirm escalation email arrival:** Cloudflare accepted the 2026-12-30 sends (`escalation_email_sent`). Call it working only when Nick says they are in the inbox.
+- **Watch the first live upkeep events** (since 2026-12-31) in `runner.jsonl`: `result_reused`, `audit_repaired`, `merge_verified`, and a `triage` slot. `lift_log_native` PR 5 (its issue is closed) should be under "Needs a look"; Nick closes or keeps it.
 - **Watch for the first live conflict return** (since 2026-12-31): `conflict_returned` or `round_not_counted` in `runner.jsonl`. `lift_log_native` PR 18 was sent back to its maker on 2026-12-31 with 2 extra rounds; PRs 27-30 conflicted with `master` then too.
 - **Watch for the first live compile-error return** (since 2026-12-31): `ci_failed` on an app PR whose failing job is a test job, with the compiler error in the comment.
 - **Watch for the first live takeover with Antigravity open** (since 2026-12-31): `account_rotated` or `account_claimed` naming Antigravity or `gui`, followed by a session on the logged-in account.
@@ -372,7 +395,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 1. **Both services are already running windowless on this laptop** via Windows Scheduled Tasks (`MakerChecker-Dashboard` at `http://127.0.0.1:8895` and `MakerChecker-Runner` polling every 3 minutes). Rerunning either in Task Scheduler kills the old PID and starts a fresh instance.
 2. **Remaining Phase 6 guardrail drills & Phase 5 confirmation**:
    - Verify **forced quota-park** recovery (label unchanged, pause comment posted, parked in dashboard, **Reassign to Current** unparks). Since 2026-12-30 an item only parks when no agy account can start.
-   - Verify **mid-round runner restart** recovery (kill runner/agent mid-round -> restart -> relaunches that round once; 2nd interruption escalates to `needs-nick`).
+   - Verify **mid-round runner restart** recovery (kill runner/agent mid-round -> restart -> relaunches that round; 3rd interruption in a row escalates to `needs-nick`).
    - Confirm **Phase 5** (Muse sends summary notifications for merged PRs / `needs-nick`).
 3. **Deploy to `home-pc` & flip `makerchecker.nickweseman.com` back from `laptop` when home** (the code is ready: MCP + OAuth pushed to `master` in `e7f719e` on 2026-12-29, 23/23 tests passing):
    - AI clients must reconnect after the move, because credentials and `oauth_store.json` are per PC: OAuth clients need approving again, and bearer clients need the new token unless the existing hash is copied over.

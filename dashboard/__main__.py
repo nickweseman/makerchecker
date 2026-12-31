@@ -17,6 +17,7 @@ from runner.config import (
 
 from .oauth import OAuthProvider
 from .server import DEFAULT_HOST, DEFAULT_PORT, create_server
+from .watch import start as start_runner_watch
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -71,6 +72,7 @@ def main(argv: list[str] | None = None) -> int:
 
     server = create_server(host=args.host, port=args.port)
     atomic_write_json(pid_path, {"pid": os.getpid(), "started_at": utc_now_iso(), "port": args.port})
+    start_runner_watch(get_home_dir())
     print(f"Maker-Checker dashboard listening on http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()

@@ -486,3 +486,19 @@ Approved changes to this spec after the original design.
   PR goes back to the maker before any review. Only a conflict where the two
   issues contradict each other goes to Nick. Reason: `lift_log_native` PR 18
   was escalated although nothing in it needed a decision.
+- 2026-12-31 (Nick): five changes so that items do not get stuck or lost, and
+  reach Nick only for real decisions. (1) A regular check finds open items
+  with a missing or conflicting label, a closed issue or no progress; it
+  repairs what it can and lists the rest. (2) Temporary failures get 3 tries,
+  and finished work is saved; replaces "relaunch once" and "re-run once".
+  (3) A second agent reads each escalation first and answers it if the issue
+  or repo does; spending, deleting data and scope changes always go to Nick.
+  (4) The default branch is checked after each merge, and there are emails for
+  that, for items waiting more than a day, and for a runner gone quiet;
+  replaces "no other email". (5) By default a repo finishes its open work
+  before a new issue starts, and makers write handoff notes in
+  `docs/changes/issue-<n>.md` instead of `AGENTS.md`, an exception to the
+  global "AGENTS.md in the same commit" rule for the watched repos. Reason: a
+  review found that single temporary failures ended in `needs-nick`, that
+  unlabeled items were never seen again, and that open PRs conflicted because
+  all of them edited `AGENTS.md`.

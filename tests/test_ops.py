@@ -227,11 +227,14 @@ class TestMergeGate(EngineCase):
             self.tick()
         self.assertEqual((self.gh.merged, self.gh.reruns, self.gh.labels(A, 2)), ([], [12] * 3, {"ci-blocked"}))
 
-    def test_cancelled_by_a_person_goes_to_nick(self) -> None:
+    def test_cancelled_run_is_rerun_once_then_goes_to_nick(self) -> None:
         self.gh.runs[12] = run_json(12, conclusion="cancelled")
         self.gh.jobs[12] = [job_json(5, "simulator", "cancelled", [("Run tests", "cancelled")])]
         self.approved(check("simulator", "cancelled", 12))
-        self.assertEqual((self.gh.merged, self.gh.labels(A, 2)), ([], {"needs-nick"}))
+        self.assertEqual((self.gh.merged, self.gh.reruns, self.gh.labels(A, 2)), ([], [12], {"approved"}))
+        self.eng.state["item_history"][self.KEY]["gate_rerun_at"] = "2026-12-01T00:00:00Z"
+        self.tick()
+        self.assertEqual((self.gh.merged, self.gh.reruns, self.gh.labels(A, 2)), ([], [12], {"needs-nick"}))
 
     def test_run_replaced_by_a_newer_green_one_does_not_block(self) -> None:
         self.gh.runs = {12: run_json(12, conclusion="cancelled"), 13: run_json(13)}

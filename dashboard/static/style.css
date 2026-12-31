@@ -351,6 +351,7 @@ body {
 .mono { font-family: var(--font-mono); }
 .mt-8 { margin-top: 8px; }
 .mt-12 { margin-top: 12px; }
+.mt-16 { margin-top: 16px; }
 .row-gap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .row-between { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 
@@ -433,6 +434,8 @@ body {
 .hidden { display: none !important; }
 
 /* Buttons */
+.nn-option { white-space: normal; text-align: left; }
+
 .btn {
   display: inline-flex;
   align-items: center;

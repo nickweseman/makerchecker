@@ -152,11 +152,13 @@ def prepare_maker_worktree(
     issue_number: int,
     resume: bool,
     home: Path | None = None,
+    keep_work: bool = False,
 ) -> tuple[Path, Path | None]:
     """Check out `branch` in this item's own maker worktree.
 
     resume: continue from the pushed branch when it exists; otherwise start from the default branch.
     A leftover worktree holding uncommitted or unpushed work is moved aside, never discarded.
+    keep_work: the last session was cut off, so leave such a worktree as it is for the next one to continue.
     Returns (worktree, moved-aside path or None).
     """
     with _repo_lock(repo, home):
@@ -167,6 +169,8 @@ def prepare_maker_worktree(
         if (path / ".git").exists():
             unpushed = _git(["rev-list", "-n", "1", "HEAD", "--not", "--remotes"], cwd=path).strip()
             if get_dirty_files(path) or unpushed:
+                if keep_work:
+                    return path, None
                 preserved = _unique_preserved_path(path)
                 _git(["checkout", "--detach"], cwd=path)
                 _git(["worktree", "move", str(path), str(preserved)], cwd=base)

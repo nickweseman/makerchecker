@@ -291,7 +291,34 @@ async function testQuotaCardsShowWeeklyFirst() {
   assert.deepEqual(shown, [["weekly", "session"], ["weekly", "5h"], ["weekly", "5h"], ["weekly", "5h"], ["weekly"]]);
 }
 
+async function testAttentionListAndAnswerButtons() {
+  const item = { repo: "o/a", number: 7, kind: "pr", title: "T", url: "https://example.test/7", since: "2026-12-20T00:00:00Z" };
+  const page = await bootDashboard({
+    stateImpl: async () =>
+      sampleState({
+        needs_nick: [
+          { ...item, parked_at: item.since, reason: "Which <units>?", question: "Which <units>?", options: ["Metric", "Imperial"] },
+          { ...item, number: 8, parked_at: item.since, reason: "r", second_opinion: true },
+        ],
+        attention: [
+          { ...item, number: 9, problem: "issue_closed", text: "Its issue is closed" },
+          { ...item, number: 10, kind: "issue", problem: "no_label", text: "No label" },
+          { ...item, number: 11, problem: "after_merge", text: "Merged, but broken" },
+        ],
+      }),
+  });
+  const nn = page.elements.get("needsNickBox").innerHTML;
+  assert.match(nn, /data-nn-reason="Decision: Which &lt;units&gt;\? Metric"/);
+  assert.equal((nn.match(/nn-option/g) || []).length, 2);
+  assert.equal((nn.match(/Another agent is checking/g) || []).length, 1);
+  assert.equal(page.elements.get("attentionWrap").classList.contains("hidden"), false);
+  const rows = page.elements.get("attentionBox").innerHTML.split('class="parked-item"').slice(1);
+  const actions = rows.map((r) => [...r.matchAll(/data-nn-action="([^"]+)"/g)].map((m) => m[1]));
+  assert.deepEqual(actions, [["park", "close"], ["needs-maker", "park", "close"], []]);
+}
+
 const tests = [
+  ["attention list and answer buttons", testAttentionListAndAnswerButtons],
   ["poll interval registered", testPollIntervalRegistered],
   ["visibility/focus fetch immediately", testVisibilityAndFocusFetchImmediately],
   ["failed poll stale indicator", testFailedPollShowsStaleThenSuccessClears],

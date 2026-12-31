@@ -199,6 +199,7 @@ class TestEscalationEmail(EmailCase):
     def test_escalations_from_before_email_was_on_are_skipped(self) -> None:
         self.gh.add(A, 1, "issue", "needs-nick")
         self.gh.nick_at[(A, 1)] = "2020-01-01T00:00:00Z"
+        self.eng.state["alerts"]["reminder"] = {"at": "2099-01-01T00:00:00Z"}  # only the reminder may mention it
         self.tick()
         self.tick()
         self.urlopen.assert_not_called()

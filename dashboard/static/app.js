@@ -325,16 +325,43 @@
     return pills.join(" ");
   }
 
+  const ATTENTION_LABELS = {
+    set_aside: "set aside",
+    issue_closed: "issue closed",
+    no_label: "no label",
+    confirm: "needs your OK",
+    stalled: "not moving",
+    after_merge: "failed after merge",
+  };
+
+  const ACTION_BUTTONS = {
+    "needs-maker": ["btn-primary", "Flip → needs-maker"],
+    "needs-checker": ["btn-secondary", "Flip → needs-checker"],
+    park: ["btn-ghost", "Park"],
+    close: ["btn-danger", "Close"],
+  };
+
+  function itemData(n) {
+    return `data-nn-repo="${escapeHtml(n.repo)}" data-nn-num="${escapeHtml(n.number)}" data-nn-kind="${escapeHtml(n.kind || "pr")}"`;
+  }
+
+  function itemButtons(n, actions) {
+    return actions
+      .filter((a) => a !== "needs-checker" || n.kind !== "issue") // only a PR can be checked
+      .map((a) => `<button class="btn ${ACTION_BUTTONS[a][0]} btn-sm" data-nn-action="${a}" ${itemData(n)}>${ACTION_BUTTONS[a][1]}</button>`)
+      .join("\n");
+  }
+
   function renderSlot(f, ciPendingMap = {}) {
     const locked = f.locked_assignment || {};
     const num = f.pr_number || f.issue_number;
     const url = ghIssueUrl(f.repo, num, Boolean(f.pr_number));
     const role = String(f.role || "").toLowerCase();
-    const makerStepCls = role === "maker" ? "active" : "done";
+    const makerStepCls = role === "maker" ? "active" : role === "triage" ? "" : "done";
     const checkerStepCls = role === "checker" ? "active" : role === "verify" ? "done" : "";
     const mergeStepCls = role === "verify" ? "active" : "";
     const batchItems = Array.isArray(f.batch_items) && f.batch_items.length > 1 ? f.batch_items : null;
-    const roleText = role === "verify" ? "fast-lane tests" : batchItems ? `checker batch (${batchItems.length} PRs)` : f.role;
+    const roleText = role === "verify" ? "fast-lane tests" : role === "triage" ? "second opinion" : batchItems ? `checker batch (${batchItems.length} PRs)` : f.role;
     const elapsed = formatElapsed(f.started_at);
     const slotKey = `${f.repo}#${f.issue_number || f.pr_number}`;
     const ciWait = ciPendingMap && ciPendingMap[slotKey];
@@ -680,19 +707,39 @@
                     <span class="small muted">${parkedCt ? `parked ${escapeHtml(parkedCt)}` : "parked"}${age ? ` (${escapeHtml(age)} ago)` : ""}</span>
                   </div>
                   ${n.title ? `<div class="mt-8">${escapeHtml(n.title)}</div>` : ""}
-                  ${n.reason ? `<div class="small muted mt-8">${escapeHtml(n.reason)}</div>` : ""}
+                  ${n.second_opinion ? `<div class="small mt-8">Another agent is checking whether it can answer this. You can also decide now.</div>` : ""}
+                  ${n.question ? `<div class="mt-8"><strong>${escapeHtml(n.question)}</strong></div>` : n.reason ? `<div class="small muted mt-8">${escapeHtml(n.reason)}</div>` : ""}
+                  ${(n.options || []).length ? `<div class="row-gap mt-8">${n.options.map((o, i) => `<button class="btn btn-sm nn-option ${i ? "btn-secondary" : "btn-primary"}" data-nn-action="needs-maker" data-nn-reason="${escapeHtml(`Decision: ${n.question} ${o}`)}" ${itemData(n)}>${escapeHtml(o)}</button>`).join("")}</div>` : ""}
                   ${n.verdict_summary ? `<div class="small muted mt-8"><code>${escapeHtml(n.verdict_summary)}</code></div>` : ""}
                 </div>
                 <div class="row-gap">
-                  <button class="btn btn-primary btn-sm" data-nn-action="needs-maker" data-nn-repo="${escapeHtml(n.repo)}" data-nn-num="${escapeHtml(n.number)}" data-nn-kind="${escapeHtml(n.kind || "pr")}">Flip → needs-maker</button>
-                  <button class="btn btn-secondary btn-sm" data-nn-action="needs-checker" data-nn-repo="${escapeHtml(n.repo)}" data-nn-num="${escapeHtml(n.number)}" data-nn-kind="${escapeHtml(n.kind || "pr")}">Flip → needs-checker</button>
-                  <button class="btn btn-ghost btn-sm" data-nn-action="park" data-nn-repo="${escapeHtml(n.repo)}" data-nn-num="${escapeHtml(n.number)}" data-nn-kind="${escapeHtml(n.kind || "pr")}">Park</button>
-                  <button class="btn btn-danger btn-sm" data-nn-action="close" data-nn-repo="${escapeHtml(n.repo)}" data-nn-num="${escapeHtml(n.number)}" data-nn-kind="${escapeHtml(n.kind || "pr")}">Close</button>
+                  ${itemButtons(n, ["needs-maker", "needs-checker", "park", "close"])}
                 </div>
               </div>`;
           })
           .join("");
       }
+    }
+
+    // Items that are lost or not moving (found by the runner's regular check)
+    const attention = st.attention || [];
+    const actionsFor = { issue_closed: ["park", "close"], set_aside: ["needs-maker", "needs-checker", "close"], after_merge: [], confirm: [] };
+    $("attentionWrap")?.classList.toggle("hidden", attention.length === 0);
+    if ($("attentionBox")) {
+      $("attentionBox").innerHTML = attention
+        .map((a) => `
+              <div class="parked-item">
+                <div>
+                  <div class="row-gap">
+                    <a class="gh-link" href="${escapeHtml(a.url || ghIssueUrl(a.repo, a.number, a.kind === "pr"))}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(a.repo)}#${escapeHtml(a.number)}</strong></a>
+                    <span class="pill ${a.problem === "set_aside" ? "pill-muted" : a.problem === "after_merge" ? "pill-err" : "pill-warn"} pill-xs">${escapeHtml(ATTENTION_LABELS[a.problem] || a.problem)}</span>
+                  </div>
+                  ${a.title ? `<div class="mt-8">${escapeHtml(a.title)}</div>` : ""}
+                  <div class="small muted mt-8">${escapeHtml(a.text)}</div>
+                </div>
+                <div class="row-gap">${itemButtons(a, actionsFor[a.problem] || ["needs-maker", "needs-checker", "park", "close"])}</div>
+              </div>`)
+        .join("");
     }
 
     $("kpiReposValue").textContent = `${watched.length} ${watched.length === 1 ? "repo" : "repos"}`;
@@ -1131,28 +1178,29 @@
     }
   });
 
-  $("needsNickBox")?.addEventListener("click", async (e) => {
+  $("needs-nick")?.addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-nn-action]");
     if (!btn) return;
     const action = btn.getAttribute("data-nn-action");
     const repo = btn.getAttribute("data-nn-repo");
     const number = Number(btn.getAttribute("data-nn-num"));
     const kind = btn.getAttribute("data-nn-kind") || "pr";
+    const reason = btn.getAttribute("data-nn-reason") || "";
     btn.disabled = true;
     clearBanner();
     try {
       const st = await apiFetch("/api/needs-nick/action", {
         method: "POST",
-        body: JSON.stringify({ repo, number, kind, action, extra_rounds: action === "needs-maker" || action === "needs-checker" ? 2 : 0 }),
+        body: JSON.stringify({ repo, number, kind, action, reason, extra_rounds: action === "needs-maker" || action === "needs-checker" ? 2 : 0 }),
       });
       renderState(st);
       const msg =
         action === "needs-maker"
-          ? `Flipped ${repo}#${number} to needs-maker (+2 extra rounds authorized).`
+          ? `Flipped ${repo}#${number} to needs-maker (+2 extra rounds authorized).${reason ? " Your answer is on GitHub for the agents." : ""}`
           : action === "needs-checker"
           ? `Flipped ${repo}#${number} to needs-checker.`
           : action === "park"
-          ? `Parked ${repo}#${number} (removed needs-nick).`
+          ? `Parked ${repo}#${number} (set aside; it stays on the "Needs a look" list).`
           : `Closed ${repo}#${number}.`;
       showBanner(msg, "ok");
     } catch (err) {

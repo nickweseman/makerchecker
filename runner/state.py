@@ -15,6 +15,9 @@ from .config import (
 )
 
 
+MAX_INTERRUPTIONS = 3  # rounds cut off by a crash, a restart or sleep, in a row
+
+
 def default_state() -> dict[str, Any]:
     return {
         "runner": {
@@ -35,6 +38,10 @@ def default_state() -> dict[str, Any]:
         "item_history": {},
         "last_seen_quotas": {},
         "quota_refresh": {},  # last refresh-all: started_at, completed_at, pending accounts, restore_to
+        "audit": {},  # last check that nothing is lost: when, what it found, what it repaired
+        "merged": {},  # merged PRs whose checks on the default branch are still watched, or failed
+        "attention": [],  # open items that are stuck, lost or set aside, shown on the dashboard
+        "alerts": {},  # reminder and post-merge emails already sent
         "escalation_emails": {},  # enabled_since, and per item: which needs-nick labeling was emailed
         "log_tail": [],
     }
@@ -144,9 +151,9 @@ def apply_extra_round_grants(config: RunnerConfig, state: dict[str, Any]) -> lis
 
 
 def register_interruption(entry: dict[str, Any]) -> str:
-    """Count an interrupted round: "relaunch" the first time, "escalate" the second."""
+    """Count an interrupted round: "relaunch" twice, then "escalate"."""
     interruptions = int(entry.get("interruptions") or 0)
-    if interruptions < 1:
+    if interruptions < MAX_INTERRUPTIONS - 1:
         entry["interruptions"] = interruptions + 1
         entry["pid"] = None
         return "relaunch"

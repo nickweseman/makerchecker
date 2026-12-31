@@ -55,11 +55,16 @@ class TestRunnerLoopBugfixes(EngineCase):
         self.assertEqual(st["runner"]["status"], "paused_gui")
         self.assertEqual(self.gh.comments, [])  # must not post a false quota pause comment
 
-    def test_maker_missing_status_escalates_instead_of_advancing(self) -> None:
+    def test_maker_missing_status_is_retried_and_never_advances(self) -> None:
         self.gh.add(A, 1, "issue", "needs-maker")
         self.gh.add(A, 2, "pr", branch="mc/issue-1", body="Closes #1")
         self.reply["maker"] = "I finished looking at it, see notes above."
         self.tick()
+        self.assertEqual(self.gh.labels(A, 1), {"needs-maker"})
+        self.tick()
+        self.no_retry_wait()
+        self.tick()
+        self.assertEqual(len(self.sessions), 3)
         self.assertEqual(self.gh.labels(A, 1), {"needs-nick"})
         self.assertEqual(self.gh.labels(A, 2), set())
         self.assertTrue(any("valid final MAKER_STATUS" in c[2] for c in self.gh.comments))

@@ -104,7 +104,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "get_queue",
             "description": (
                 "Get running slots, items waiting on CI (with separate build-artifact and test status), "
-                "needs_nick items (blocked on Nick with reason, rounds, age, verdict summary), "
+                "needs_nick items (blocked on Nick with reason, question and options, rounds, age, verdict summary), "
+                "attention items (open but not moving, without a label, or broken after the merge), "
                 "queued items (with waiting_reason), parked items, and next assignment."
             ),
             "inputSchema": {
@@ -324,8 +325,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "resolve_needs_nick",
             "description": (
-                "Act on a needs-nick issue or PR directly: flip to 'needs-maker' (optionally authorizing extra rounds), "
-                "flip to 'needs-checker', 'park' (remove needs-nick while leaving open), or 'close'."
+                "Act on a needs-nick or attention item directly: flip to 'needs-maker' (optionally authorizing extra rounds), "
+                "flip to 'needs-checker', 'park' (set aside with the `parked` label, still open), or 'close'. A reason given with a flip is also "
+                "posted on the linked issue, where the agents read it."
             ),
             "inputSchema": {
                 "type": "object",
@@ -685,6 +687,7 @@ class MCPDispatcher:
                 "slots": payload.get("slots") or {},
                 "ci_pending": payload.get("ci_pending") or {},
                 "needs_nick": payload.get("needs_nick") or [],
+                "attention": payload.get("attention") or [],
                 "queue": payload.get("queue") or [],
                 "parked": payload.get("parked") or {},
             }

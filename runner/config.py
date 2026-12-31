@@ -47,10 +47,14 @@ STATE_LABELS = {
     "needs-checker": ("FBCA04", "Ready for Checker agent to independently verify"),
     "needs-nick": ("D93F0B", "Escalated to Nick for a decision"),
     "ci-blocked": ("BFDADC", "Blocked on CI capacity/evidence only (no blocking code defects); Muse may authorize extra rounds"),
+    "parked": ("C5DEF5", "Set aside by Nick: no agent works on it, and the dashboard keeps listing it"),
     "approved": ("0E8A16", "Verified by Checker and eligible for auto-merge"),
     "fast-lane": ("5319E7", "Maker-only route: skip Checker and auto-merge if tests pass"),
 }
 
+
+# Items with one of these wait for a person or for CI, so no session starts on them
+HOLD_LABELS = {"needs-nick", "ci-blocked", "parked"}
 
 NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -217,6 +221,8 @@ class RunnerConfig:
     burn_warning_pct_per_hour: float = 2.0  # above this, quota will probably expire unused
     grok_model: str = DEFAULT_GROK_MODEL
     pool_migrated_agents: list[str] = field(default_factory=lambda: ["grok"])
+    max_open_prs_per_repo: int = 1  # a new issue waits while this many are unfinished in its repo; 0 = no limit
+    second_opinion: bool = True  # another agent looks at each escalation before Nick is emailed
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -250,6 +256,8 @@ class RunnerConfig:
             errors.append("quota_refresh_minutes must be 0 (off) or >= 15")
         if not self.burn_warning_pct_per_hour > 0:
             errors.append("burn_warning_pct_per_hour must be > 0")
+        if self.max_open_prs_per_repo < 0:
+            errors.append("max_open_prs_per_repo must be >= 0")
         if self.grok_model not in INCLUDED_GROK_MODELS:
             errors.append(
                 f"Invalid grok_model '{self.grok_model}'. Must be an included model: {', '.join(INCLUDED_GROK_MODELS)}"
@@ -275,6 +283,8 @@ class RunnerConfig:
             "burn_warning_pct_per_hour": self.burn_warning_pct_per_hour,
             "grok_model": self.grok_model,
             "pool_migrated_agents": list(self.pool_migrated_agents),
+            "max_open_prs_per_repo": self.max_open_prs_per_repo,
+            "second_opinion": self.second_opinion,
         }
 
     @classmethod
@@ -298,6 +308,8 @@ class RunnerConfig:
             burn_warning_pct_per_hour=float(data.get("burn_warning_pct_per_hour", 2.0)),
             grok_model=str(data.get("grok_model") or DEFAULT_GROK_MODEL),
             pool_migrated_agents=[str(a) for a in data.get("pool_migrated_agents", [])],
+            max_open_prs_per_repo=int(data.get("max_open_prs_per_repo", 1)),
+            second_opinion=bool(data.get("second_opinion", True)),
         )
 
 
