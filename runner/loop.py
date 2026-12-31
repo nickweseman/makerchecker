@@ -41,7 +41,13 @@ from .state import (
 _CLOSES_RE = re.compile(r"\bcloses\s+#(\d+)\b", re.IGNORECASE)
 _BRANCH_ISSUE_RE = re.compile(r"^mc/issue-(\d+)$")
 MAX_DEFECT_ROUNDS = 3
-MAX_AUTO_CI_ROUND_GRANTS = 2
+MAX_UNCOUNTED_ROUNDS = 3  # reviews blocked only by a conflict or CI that do not use up a defect round
+MAX_CONFLICT_RETURNS = 5  # conflicts sent back before a review, per item
+CONFLICT_NOTICE = (
+    "This PR has a merge conflict with the default branch. Rebase onto the latest default branch, combine both "
+    "changes, and re-run all tests. A conflict that takes real work is still yours when both issues say what the "
+    "result must do. Escalate with MAKER_STATUS: NEEDS-NICK only if the two contradict each other."
+)
 WAKE_SETTLE_SECONDS = 15  # after a session ends, let GitHub's label listings catch up before polling
 REQUEST_CHECK_SECONDS = 5  # how often an idle runner looks for a dashboard quota-refresh request
 NO_RUNS_GRACE_SECONDS = 15 * 60
@@ -1182,12 +1188,8 @@ class RunnerEngine:
         issue_body = str(issue_data.get("body", item.body))
         is_artifact, tests_gate = self._resolve_artifact_mode(hist, item.repo, issue_title, issue_body, item.labels)
         conflict_notice = ""
-        if is_pr and hist.get("is_conflict_delta"):
-            conflict_notice = (
-                "This PR was previously approved but hit a merge conflict with the default branch. "
-                "Rebase onto the latest default branch, resolve mechanical conflicts, and re-run all tests. "
-                "If this is a semantic conflict, escalate with MAKER_STATUS: NEEDS-NICK."
-            )
+        if is_pr and (hist.get("is_conflict_delta") or hist.get("needs_rebase")):
+            conflict_notice = CONFLICT_NOTICE
         prompt = adapters.build_maker_prompt(
             repo=item.repo,
             default_branch=default_branch,
@@ -2009,7 +2011,7 @@ class RunnerEngine:
             self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-nick")
             return
 
-        self._set(hist, unparseable_retries=0, interruptions=0, is_conflict_delta=False)
+        self._set(hist, unparseable_retries=0, interruptions=0, is_conflict_delta=False, needs_rebase=False)
 
         if verdict == "APPROVED":
             self._set(hist, approved_sha=reviewed_sha or None)
@@ -2024,36 +2026,37 @@ class RunnerEngine:
             self._log(state, "verdict_needs_nick", f"PR {item.repo}#{item.number} -> needs-nick")
             return
 
-        # VERDICT: DEFECTS — enforce round cap (unless CI capacity/evidence only -> auto-authorize / ci-blocked)
+        # VERDICT: DEFECTS — enforce round cap, but do not count rounds blocked only by a conflict or CI
         self._set(hist, approved_sha=None)
-        self._end_watch(state, hist_key)
         verdicts_count = int(hist.get("verdicts_count", 0)) + 1
         cap = self._effective_defect_cap(hist)
+        conflict = adapters.parse_blocker_kind(review_text) == "CONFLICT"
+        ci_only = not conflict and (
+            adapters.is_ci_only_blocker(review_text)
+            or (verdicts_count >= cap and bool(hist.get("last_ci_capacity_blocker")))
+        )
+        uncounted = int(hist.get("uncounted_rounds") or 0)
+        if (conflict or ci_only) and uncounted < MAX_UNCOUNTED_ROUNDS:
+            self._set(hist, uncounted_rounds=uncounted + 1, needs_rebase=conflict)
+            watch = state["ci_pending"].get(hist_key)
+            what = "a merge conflict" if conflict else "missing CI results"
+            not_counted = f"the only blocker is {what}, so this review does not count toward the {cap}-round limit"
+            if ci_only and watch and watch["status"] != "green" and watch.get("head_sha") == reviewed_sha:
+                # The maker has nothing to fix: keep watching CI, and review again when it ends
+                self._set(hist, await_ci_sha=reviewed_sha)
+                self.gh.comment(item.repo, "pr", item.number,
+                                f"Runner: {not_counted}. CI is still running; the checker looks again when it ends.")
+                self._log(state, "round_not_counted", f"PR {item.repo}#{item.number}: {not_counted}; waiting for CI")
+                return
+            self._end_watch(state, hist_key)
+            self.gh.comment(item.repo, "pr", item.number, f"Runner: {not_counted}. Back to the maker.")
+            self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-maker")
+            self._log(state, "round_not_counted", f"PR {item.repo}#{item.number}: {not_counted} -> needs-maker")
+            return
+        self._end_watch(state, hist_key)
         self._set(hist, verdicts_count=verdicts_count)
         if verdicts_count >= cap:
-            ci_only = adapters.is_ci_only_blocker(review_text) or bool(hist.get("last_ci_capacity_blocker"))
             if ci_only:
-                auto_grants = int(hist.get("auto_ci_grants") or 0)
-                if auto_grants < MAX_AUTO_CI_ROUND_GRANTS:
-                    new_extra = int(hist.get("extra_rounds") or 0) + 1
-                    new_cap = MAX_DEFECT_ROUNDS + new_extra
-                    self._set(hist, extra_rounds=new_extra, auto_ci_grants=auto_grants + 1)
-                    self.gh.comment(
-                        item.repo,
-                        "pr",
-                        item.number,
-                        f"Runner guardrail: reached round {verdicts_count}/{cap} with no blocking code defects "
-                        f"(CI capacity/evidence blocker only). Auto-authorizing +1 extra round (new cap {new_cap}) "
-                        "without gating Nick; flipping to `needs-maker`.",
-                    )
-                    self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-maker")
-                    self._log(
-                        state,
-                        "round_cap_auto_extended",
-                        f"PR {item.repo}#{item.number} hit {cap} rounds (CI capacity/evidence only); "
-                        f"auto-authorized +1 extra round (new cap {new_cap}) -> needs-maker",
-                    )
-                    return
                 reason = (
                     f"Reached the {cap}-round cap with no blocking code defects (CI capacity/evidence blocker only). "
                     "Labeled `ci-blocked` instead of `needs-nick`; Muse may authorize extra rounds."
@@ -2252,6 +2255,8 @@ class RunnerEngine:
 
                 if comment_verdict is not None:
                     review_text = comment_body
+                    if item.number in batch_blockers and adapters.parse_blocker_kind(comment_body) is None:
+                        review_text = f"BLOCKER_KIND: {batch_blockers[item.number]}\n{comment_body}"
                 else:
                     blocker_line = (
                         f"BLOCKER_KIND: {batch_blockers[item.number]}\n"
@@ -2575,6 +2580,36 @@ class RunnerEngine:
 
     # --- main loop ---
 
+    def _not_reviewable(self, state: dict[str, Any], item: QueueItem, hist_key: str) -> str:
+        """Why a checker should not look at this PR yet, or "". Sends a conflicting PR back to its maker:
+        a review of code that has to be rebased first is wasted."""
+        hist = self._history(state, hist_key)
+        pr = self.gh.get_pr(item.repo, item.number)
+        head = str(pr.get("headRefOid") or "")
+        mergeable = str(pr.get("mergeable") or "").upper()
+        if mergeable == "UNKNOWN" and hist.get("merge_check_waited") != head:
+            # GitHub works this out on request, for example just after another PR merged. Wait for it once
+            self._set(hist, merge_check_waited=head)
+            self._wake.set()
+            return "Waiting for GitHub to work out whether it has a merge conflict"
+        returns = int(hist.get("conflict_returns") or 0)
+        if mergeable == "CONFLICTING" and hist.get("conflict_head") != head and returns < MAX_CONFLICT_RETURNS:
+            self._end_watch(state, hist_key)
+            self._set(hist, needs_rebase=True, conflict_head=head, conflict_returns=returns + 1, await_ci_sha=None)
+            self.gh.comment(
+                item.repo, "pr", item.number,
+                f"Runner: `{head[:7]}` has a merge conflict with the default branch, so it goes back to the maker for a "
+                "rebase before any review. This does not count toward the round limit.",
+            )
+            self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-maker")
+            self._log(state, "conflict_returned", f"PR {item.repo}#{item.number}: merge conflict -> needs-maker, no review used")
+            self._wake.set()
+            return "Merge conflict: back to the maker for a rebase"
+        watch = state["ci_pending"].get(hist_key)
+        if watch and watch["status"] != "green" and head and hist.get("await_ci_sha") == head:
+            return "Waiting for CI before the next review"
+        return ""
+
     def _dispatch(
         self,
         config: RunnerConfig,
@@ -2632,12 +2667,31 @@ class RunnerEngine:
                     reasons[key] = f"Merge failed: {exc}"
                     self._log(state, "error", f"Merge step failed for {key} (will retry): {exc}")
 
+        held: set[str] = set()  # needs-checker items that must not be reviewed in this poll
+        for _, item in entries:
+            hist_key = item_key(item.repo, issue_of(item))
+            if item.action_label != "needs-checker" or hist_key in settled or item_holder(hist_key):
+                continue
+            if self._finished_at.get(item.repo, 0) > poll_started:
+                continue
+            watch = state["ci_pending"].get(hist_key)
+            if watch and watch.get("fast_lane"):
+                continue
+            try:
+                reason = self._not_reviewable(state, item, hist_key)
+            except Exception as exc:
+                self._log(state, "error", f"Conflict check failed for {hist_key} (reviewing anyway): {exc}")
+                continue
+            if reason:
+                held.add(hist_key)
+                reasons[item_key(item.repo, item.number)] = reason
+
         claimed_keys: set[str] = set()
         for wr, item in entries:
             key = item_key(item.repo, item.number)
             hist_key = item_key(item.repo, issue_of(item))
             watch = state["ci_pending"].get(hist_key)
-            if item.action_label == "approved" or hist_key in settled or hist_key in claimed_keys:
+            if item.action_label == "approved" or hist_key in settled or hist_key in claimed_keys or hist_key in held:
                 continue
             if item_holder(hist_key):
                 continue  # this item already has an active slot
@@ -2675,6 +2729,7 @@ class RunnerEngine:
                         and it2.action_label == "needs-checker"
                         and item_key(it2.repo, issue_of(it2)) not in settled
                         and item_key(it2.repo, issue_of(it2)) not in claimed_keys
+                        and item_key(it2.repo, issue_of(it2)) not in held
                         and not item_holder(item_key(it2.repo, issue_of(it2)))
                         and not (
                             (w2 := state["ci_pending"].get(item_key(it2.repo, issue_of(it2))))

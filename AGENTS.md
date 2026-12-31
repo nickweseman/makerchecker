@@ -5,6 +5,14 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-31)
 
+- **Merge conflicts and unfinished builds no longer use up review rounds (approved by Nick 2026-12-31): PUSHED TO `master`.** The runner loads it at its next moment with no session running.
+  - Why: `lift_log_native` PR 18 went to `needs-nick` at the 3-round limit although round 3 found no bug in it: PR 17 had merged first and conflicted, and its IPA build was still queued.
+  - **Before a review (`_not_reviewable` in `runner/loop.py`):** a `needs-checker` PR that GitHub reports as conflicting goes straight back to the maker, with no checker session and no round used. Once per commit, 5 times per item at most (`MAX_CONFLICT_RETURNS`); after that it is reviewed anyway. If GitHub does not know yet, the PR waits one poll.
+  - **After a review (`_apply_checker_verdict`):** `BLOCKER_KIND: CONFLICT` (new) or `CI_ONLY` means the round is not counted, 3 times per item at most (`MAX_UNCOUNTED_ROUNDS`). This replaces the earlier automatic +1 round at the cap. After that, rounds count again, and the cap leads to `ci-blocked` (CI only) or `needs-nick`.
+  - If that CI is still running on the reviewed commit, the PR stays with the checker, and the next review starts when CI ends. No maker session is started for it.
+  - `MAKER.md` and `CHECKER.md`: a conflict that needs both features combined is the maker's job. Only two issues that contradict each other go to Nick.
+  - **Limit:** a review that finds a real defect as well as a conflict still counts.
+  - **Verified:** 204/204 tests. **Not verified:** a live conflict return.
 - **Owner comments reach the agents, and code that does not compile skips the checker (approved by Nick 2026-12-31): PUSHED TO `master`.** The runner loads it at its next moment with no session running.
   - Why: in a review of 9 `lift_log_native` PRs, makers had missed Nick's issue comments on 3 of them, because the prompt held only the issue body. PR 28 used a checker round on tests that did not compile.
   - **Comments (`owner_comments` in `runner/adapters.py`):** maker, checker and batch checker prompts include the repo owner's issue comments; the newest wins over the issue body. Anyone else's are left out, because the repos are public. `MAKER.md` has makers look for new ones just before each push.
@@ -12,7 +20,7 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
   - **Compile errors (`compile_excerpt` in `runner/ci.py`, `_uncompiled_tests` in `runner/loop.py`):** where failing tests do not block (app builds), a test job whose log shows a compiler error now goes back to the maker at once and also blocks the merge. It counts as a CI failure, not a defect round, unless the PR was already approved. Recognized: Swift, C and TypeScript error formats. An unreadable log does not block.
   - A checker session already running is not stopped, so a compile error found meanwhile is acted on when it ends.
   - Log excerpts now start at the compiler error and cut very long lines; before, PR 28's excerpt showed only compiler flags.
-  - **Verified:** 197/197 tests; run read-only on real data, the merge gate blocks PR 28's broken commit and still passes PR 29's, whose simulator tests failed. **Not verified:** a live round.
+  - **Verified:** by tests; run read-only on real data, the merge gate blocks PR 28's broken commit and still passes PR 29's, whose simulator tests failed. **Not verified:** a live round.
 - **Items no longer wait for Antigravity to close if the logged-in agy account can run them (approved by Nick 2026-12-31, `aae2e25`): LIVE on the laptop since 2026-12-31 12:48 Central.**
   - Why: the login is never switched while Antigravity is open, so an item locked to another agy account waited even when the logged-in one had quota. A new item did the same if its chosen account had good figures under 15 minutes old.
   - Now (`_gui_block`, `_claim_quota`, `_claim_assignment` in `runner/loop.py`): a blocked account counts as `gui` before its stored figures are used. A locked item moves to the logged-in account for good (`account_rotated`). A new item tries the logged-in account first, then the usual fallback order.
@@ -351,6 +359,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - **`maker-deploy` cannot read Workers logs or KV, or edit DNS.** An item that needs those (`index#3` A5 may) ends in `needs-nick` unless a synthetic test is accepted.
 - **Waiting on Nick:** a warranty test capture (proves the confirmation email), and whether to use a D1-only token for the three Pages apps (see "Maker Cloudflare login").
 - **Confirm escalation email arrival:** Cloudflare accepted the 2026-12-30 sends (`escalation_email_sent`). Call it working only when Nick says they are in the inbox.
+- **Watch for the first live conflict return** (since 2026-12-31): `conflict_returned` or `round_not_counted` in `runner.jsonl`. `lift_log_native` PR 18 was sent back to its maker on 2026-12-31 with 2 extra rounds; PRs 27-30 conflicted with `master` then too.
 - **Watch for the first live compile-error return** (since 2026-12-31): `ci_failed` on an app PR whose failing job is a test job, with the compiler error in the comment.
 - **Watch for the first live takeover with Antigravity open** (since 2026-12-31): `account_rotated` or `account_claimed` naming Antigravity or `gui`, followed by a session on the logged-in account.
 

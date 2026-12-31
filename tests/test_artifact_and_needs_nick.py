@@ -190,6 +190,92 @@ class TestCompileErrorsBlock(EngineCase):
             self.assertIn(line, ci.compile_excerpt(TS + line))
 
 
+class TestUncountedRounds(EngineCase):
+    """A round is only used up by something the maker got wrong."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.gh.add(A, 1, "issue")
+        self.gh.add(A, 2, "pr", "needs-checker", branch="mc/issue-1", body="Closes #1")
+        self.pr = self.gh.items[(A, 2)]
+        self.hist = self.eng.state["item_history"].setdefault(f"{A}#1", {"verdicts_count": 2})  # last round before the cap
+
+    def roles(self) -> list[str]:
+        return [s[1] for s in self.sessions]
+
+    def test_conflict_goes_to_the_maker_without_a_review(self) -> None:
+        self.pr["mergeable"] = "CONFLICTING"
+        self.tick()
+        self.assertEqual(self.roles(), [])
+        self.assertEqual(self.gh.labels(A, 2), {"needs-maker"})
+        self.tick()
+        self.assertEqual(self.roles(), ["maker"])
+        self.assertIn(loop.CONFLICT_NOTICE, self.prompts[0])
+        self.assertEqual(self.hist["verdicts_count"], 2)
+
+    def test_same_commit_is_returned_once_and_returns_are_limited(self) -> None:
+        for extra in ({"conflict_head": "a" * 40}, {"conflict_returns": loop.MAX_CONFLICT_RETURNS}):
+            with self.subTest(extra=extra):
+                self.setUp()
+                self.hist.update(extra)
+                self.pr["mergeable"] = "CONFLICTING"
+                self.tick()
+                self.assertEqual(self.roles(), ["checker"])
+
+    def test_unknown_mergeability_waits_one_poll(self) -> None:
+        self.pr["mergeable"] = "UNKNOWN"
+        self.tick()
+        self.assertEqual(self.roles(), [])
+        self.tick()
+        self.assertEqual(self.roles(), ["checker"])
+
+    def test_conflicting_pr_is_left_out_of_a_batch(self) -> None:
+        self.gh.add(A, 3, "issue")
+        self.gh.add(A, 4, "pr", "needs-checker", branch="mc/issue-3", body="Closes #3")
+        self.gh.items[(A, 4)]["mergeable"] = "CONFLICTING"
+        self.tick()
+        self.assertEqual(self.roles(), ["checker"])
+        self.assertNotIn("Batch Review Mode (Opp", self.prompts[0])
+        self.assertEqual(self.gh.labels(A, 4), {"needs-maker"})
+
+    def test_review_blocked_only_by_a_conflict_is_not_counted(self) -> None:
+        # PR 18, round 3: another PR merged during the review, and the build was still queued
+        self.reply["checker"] = "No IPA artifact yet.\nBLOCKER_KIND: CONFLICT\nVERDICT: DEFECTS"
+        self.tick()
+        self.assertEqual(self.gh.labels(A, 2), {"needs-maker"})
+        self.assertEqual(self.hist["verdicts_count"], 2)
+        self.assertTrue(self.hist["needs_rebase"])
+
+    def test_real_defects_and_endless_conflicts_still_reach_nick(self) -> None:
+        for reply, used in (("Bug.\nVERDICT: DEFECTS", 0),
+                            ("BLOCKER_KIND: CONFLICT\nVERDICT: DEFECTS", loop.MAX_UNCOUNTED_ROUNDS)):
+            with self.subTest(reply=reply):
+                self.setUp()
+                self.hist["uncounted_rounds"] = used
+                self.reply["checker"] = reply
+                self.tick()
+                self.assertEqual(self.gh.labels(A, 2), {"needs-nick"})
+
+    def test_running_build_is_waited_for_instead_of_another_maker_round(self) -> None:
+        self.gh.runs[1000001] = run_json(1000001, "in_progress", None, name="IPA Build")
+        self.eng.state["ci_pending"][f"{A}#1"] = {
+            "repo": A, "kind": "pr", "number": 2, "pr_number": 2, "issue_number": 1, "branch": "mc/issue-1",
+            "head_sha": "a" * 40, "head_since": utc_now_iso(), "run_ids": [1000001], "reported_run_ids": [1000001],
+            "status": "pending", "parallel_checker": True, "label": "needs-checker", "fast_lane": False, "reruns": {}, "round": 3,
+        }
+        self.reply["checker"] = "BLOCKER_KIND: CI_ONLY\nVERDICT: DEFECTS"
+        self.tick()
+        self.tick()
+        self.assertEqual(self.roles(), ["checker"])  # no maker, and no second review while it runs
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+        self.gh.runs[1000001] = run_json(1000001, name="IPA Build")
+        self.reply["checker"] = "VERDICT: APPROVED"
+        self.tick()
+        self.assertEqual(self.roles(), ["checker", "checker"])
+        self.assertEqual(self.gh.labels(A, 2), {"approved"})
+        self.assertEqual(self.hist["verdicts_count"], 2)
+
+
 def config_of(case: EngineCase) -> RunnerConfig:
     return RunnerConfig.from_dict(json.loads(get_config_path(case.home).read_text(encoding="utf-8")))
 
@@ -256,7 +342,7 @@ class TestRoundCapCiOnlyAndNeedsNick(unittest.TestCase):
             agy_restorer=lambda _e: True,
         )
 
-    def test_ci_only_round_cap_auto_extends_then_ci_blocked_not_needs_nick(self) -> None:
+    def test_ci_only_rounds_are_not_counted_then_ci_blocked_not_needs_nick(self) -> None:
         self.gh.add(self.repo, 9, "issue", body="Deliver plain IPA artifact")
         self.gh.add(self.repo, 10, "pr", "needs-checker", branch="mc/issue-9", body="Closes #9")
         review_body = (
@@ -275,14 +361,14 @@ class TestRoundCapCiOnlyAndNeedsNick(unittest.TestCase):
              mock.patch("runner.git_ops.enforce_checker_readonly", return_value=[]):
             eng.run_once()
 
-        # First CI-only cap hit auto-authorizes +1 extra round -> needs-maker (NOT needs-nick!)
+        # At the cap, a CI-only review is not counted -> needs-maker (NOT needs-nick!)
         self.assertEqual(self.gh.labels(self.repo, 10), {"needs-maker"})
         st = load_state(self.home)
-        self.assertEqual(st["item_history"][f"{self.repo}#9"]["extra_rounds"], 1)
+        self.assertEqual(st["item_history"][f"{self.repo}#9"]["verdicts_count"], loop.MAX_DEFECT_ROUNDS - 1)
 
-        # After exhausting MAX_AUTO_CI_ROUND_GRANTS, it labels ci-blocked (NOT needs-nick) and stays visible in queue
+        # After MAX_UNCOUNTED_ROUNDS, it labels ci-blocked (NOT needs-nick) and stays visible in queue
         self.gh.items[(self.repo, 10)]["labels"] = {"needs-checker"}
-        eng.state["item_history"][f"{self.repo}#9"]["auto_ci_grants"] = loop.MAX_AUTO_CI_ROUND_GRANTS
+        eng.state["item_history"][f"{self.repo}#9"]["uncounted_rounds"] = loop.MAX_UNCOUNTED_ROUNDS
         eng.state["item_history"][f"{self.repo}#9"]["verdicts_count"] = loop.MAX_DEFECT_ROUNDS + 1
         save_state(eng.state, self.home)
 

@@ -27,7 +27,7 @@ These instructions are model-neutral. Use whatever read, search, and shell tools
    - Check production/data integrity constraints explicitly (for example, for Lift Log: confirm sync/export JSON format is unchanged unless the issue explicitly asked to change it).
 4. **Delta review after mechanical merge conflict**:
    - If the runner indicates this round is a delta review after a mechanical conflict resolution, verify that the conflict resolution preserved both the PR's acceptance criteria and the default branch's changes, and re-run verification.
-   - If the conflict is **semantic** (default branch changed behavior the PR depends on), return `VERDICT: NEEDS-NICK` and explain both sides clearly.
+   - If the conflict is **semantic** (the two issues contradict each other), return `VERDICT: NEEDS-NICK` and explain both sides clearly.
 
 ## Downloadable Artifact Deliverables (IPA / APK / Binary)
 
@@ -36,7 +36,11 @@ When an issue's deliverable is a downloadable artifact (such as a native iOS `.i
 - **Delivery gate:** Treat **build + downloadable artifact + static/artifact inspection + code diff review** as the delivery gate.
 - **Test failures are non-blocking by default:** Simulator, UI, or unit test failures, timeouts, or CI runner capacity skips are reported as **Known Test Limits / Follow-up Defects**, NOT as blockers to `VERDICT: APPROVED` — **unless** Nick's issue text explicitly says tests gate delivery (e.g., "tests gate", "simulator tests must pass"). Code that does not compile, test code included, is not a test failure: it always blocks.
 - If build + artifact + inspection + code review pass and only simulator/UI/unit tests failed or timed out, list those test limits clearly in a `### Known Test Limits / Follow-up Defects` section and return `VERDICT: APPROVED`.
-- **CI capacity / missing evidence only:** If you find **no blocking code defects** and must return `VERDICT: DEFECTS` solely because CI runner capacity or missing build/artifact evidence prevented verification, include `BLOCKER_KIND: CI_ONLY` on its own line immediately before `VERDICT: DEFECTS`. This allows the runner to label `ci-blocked` instead of gating Nick on `needs-nick` if the round cap is hit.
+- **CI capacity / missing evidence only:** If you find **no blocking code defects** and must return `VERDICT: DEFECTS` solely because CI runner capacity or missing build/artifact evidence prevented verification, include `BLOCKER_KIND: CI_ONLY` on its own line immediately before `VERDICT: DEFECTS`. The runner then does not count the round, and waits for a build that is still running.
+
+## Merge Conflicts
+
+If the PR conflicts with the default branch and you find **no other code defect**, return `VERDICT: DEFECTS` with `BLOCKER_KIND: CONFLICT` on its own line immediately before it, even if CI evidence is missing too. The runner then does not count the round. A conflict that needs both features combined is still work for the maker when both issues say what the result must do. Never add a `BLOCKER_KIND` line to hide a real code defect.
 
 ## Verdict Rules
 
@@ -49,7 +53,7 @@ Choose **one** verdict:
   - Scope change (adding/dropping a feature)
   - Destructive or irreversible action (data migration, deleting user data, spending)
   - Judgment call with real tradeoffs (cost vs. quality, UX direction)
-  - Semantic merge conflict (explain both sides)
+  - Semantic merge conflict where the two issues contradict each other (explain both sides)
   - The PR leaves a deploy, a secret, or a live check for Nick to do after the merge. Never approve "merged, plus commands to run", even if the issue offers it as a fallback; name the exact blocker
 
 Do **not** escalate normal bugs, missing tests, or implementation mistakes — those are `VERDICT: DEFECTS`.

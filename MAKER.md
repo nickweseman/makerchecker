@@ -63,7 +63,8 @@ When the runtime context has a **CI Result to Address** section, your earlier pu
    - Read the latest Checker review comment on the PR thread (or the runner's merge-conflict notice).
 2. **Rebase & fix**:
    - Rebase `mc/issue-<n>` onto the latest `origin/<default-branch>`.
-   - If you hit a **semantic merge conflict** (the default branch changed behavior this PR depends on), do not guess — stop and escalate.
+   - If the conflict needs real work, combine both features. That is your job when both issues say what the result must do.
+   - Only if the two issues **contradict** each other (a **semantic merge conflict**), do not guess — stop and escalate.
    - Fix every defect listed by criterion ID (`A1`, `A2`, ...). Do not ignore or argue away concrete defects; if a defect reveals a genuine spec ambiguity, escalate instead.
    - Re-run all verification commands and confirm they pass.
    - Check for new owner comments on the issue (Round 1, step 4) and apply them.

@@ -481,3 +481,8 @@ Approved changes to this spec after the original design.
 - 2026-12-31 (Nick): code that does not compile, test code included, goes
   straight back to the maker without a checker review, even where failing
   tests do not block delivery. Reason: a checker round was spent on it.
+- 2026-12-31 (Nick): merge conflicts and unfinished builds do not use up the
+  3 defect rounds (with limits, so nothing loops forever), and a conflicting
+  PR goes back to the maker before any review. Only a conflict where the two
+  issues contradict each other goes to Nick. Reason: `lift_log_native` PR 18
+  was escalated although nothing in it needed a decision.

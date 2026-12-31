@@ -17,9 +17,9 @@ from .quota import clean_claude_env, clean_grok_env, find_agy_exe, find_claude_e
 
 _VERDICT_RE = re.compile(r"^VERDICT:\s*(APPROVED|DEFECTS|NEEDS-NICK)$")
 _BATCH_VERDICT_RE = re.compile(r"^(?:PR\s*)?#(\d+)\s+VERDICT:\s*(APPROVED|DEFECTS|NEEDS-NICK)\s*$", re.IGNORECASE | re.MULTILINE)
-_BATCH_BLOCKER_KIND_RE = re.compile(r"^(?:PR\s*)?#(\d+)\s+BLOCKER_KIND:\s*(CI_ONLY|CODE)\s*$", re.IGNORECASE | re.MULTILINE)
+_BATCH_BLOCKER_KIND_RE = re.compile(r"^(?:PR\s*)?#(\d+)\s+BLOCKER_KIND:\s*(CI_ONLY|CONFLICT|CODE)\s*$", re.IGNORECASE | re.MULTILINE)
 _MERGE_ORDER_RE = re.compile(r"^MERGE_ORDER:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
-_BLOCKER_KIND_RE = re.compile(r"^BLOCKER_KIND:\s*(CI_ONLY|CODE)\s*$", re.MULTILINE)
+_BLOCKER_KIND_RE = re.compile(r"^BLOCKER_KIND:\s*(CI_ONLY|CONFLICT|CODE)\s*$", re.MULTILINE)
 _MAKER_STATUS_RE = re.compile(r"^MAKER_STATUS:\s*(READY|CI_PENDING|NEEDS-NICK)$")
 _CI_RUNS_RE = re.compile(r"^CI_RUNS:\s*(.*)$", re.MULTILINE)
 GROK_CHECKER_DISALLOWED_TOOLS = "StrReplace,Write,Delete,EditNotebook"
@@ -72,7 +72,7 @@ def detect_artifact_deliverable(
 
 
 def parse_blocker_kind(text: str) -> str | None:
-    """Parse optional `BLOCKER_KIND: CI_ONLY | CODE` line from checker review text."""
+    """Parse optional `BLOCKER_KIND: CI_ONLY | CONFLICT | CODE` line from checker review text."""
     matches = _BLOCKER_KIND_RE.findall(text or "")
     return matches[-1] if matches else None
 
@@ -82,7 +82,7 @@ def is_ci_only_blocker(text: str) -> bool:
     kind = parse_blocker_kind(text)
     if kind == "CI_ONLY":
         return True
-    if kind == "CODE":
+    if kind in ("CODE", "CONFLICT"):
         return False
     body = text or ""
     return bool(_NO_CODE_DEFECTS_RE.search(body) and _CI_CAPACITY_TEXT_RE.search(body))
@@ -252,7 +252,8 @@ def build_batch_checker_prompt(
         f"MERGE_ORDER: {pr_nums}",
         *[f"PR #{it['pr_number']} VERDICT: APPROVED | DEFECTS | NEEDS-NICK" for it in items],
         "```",
-        "(If a PR's only blocker is CI capacity/evidence with no code defects, also include `PR #<n> BLOCKER_KIND: CI_ONLY`.)",
+        "(If a PR's only blocker is CI capacity/evidence with no code defects, also include `PR #<n> BLOCKER_KIND: CI_ONLY`. "
+        "If its only blocker is a merge conflict, with or without missing CI evidence, use `PR #<n> BLOCKER_KIND: CONFLICT`.)",
     ]
     for idx, it in enumerate(items, 1):
         artifact_deliverable = bool(it.get("artifact_deliverable"))
@@ -293,7 +294,7 @@ def parse_batch_verdicts(text: str) -> dict[int, str]:
 
 
 def parse_batch_blocker_kinds(text: str) -> dict[int, str]:
-    """Parse optional `PR #<n> BLOCKER_KIND: CI_ONLY | CODE` lines from a batch checker response."""
+    """Parse optional `PR #<n> BLOCKER_KIND: CI_ONLY | CONFLICT | CODE` lines from a batch checker response."""
     kinds: dict[int, str] = {}
     for m in _BATCH_BLOCKER_KIND_RE.finditer(text or ""):
         kinds[int(m.group(1))] = m.group(2).upper()
