@@ -1218,7 +1218,7 @@ class RunnerEngine:
             if watch["kind"] == "pr"
             else self.gh.find_open_pr_for_branch(watch["repo"], watch["branch"])
         )
-        if not pr_info or pr_info.get("state") != "OPEN":
+        if not pr_info or (pr_info.get("state") and pr_info.get("state") != "OPEN"):
             return False
         pr_number = int(pr_info["number"])
         self.gh.add_label(watch["repo"], "pr", pr_number, "needs-checker")

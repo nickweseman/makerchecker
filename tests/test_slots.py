@@ -783,7 +783,14 @@ class TestParallelCheckerAndCi(EngineCase):
             "reruns": {}, "runs": [], "status": "watching",
             "since": "2026-12-30T19:07:21Z", "head_since": "2026-12-30T19:08:47Z", "last_checked_at": None,
         }
-        st = self.tick()  # upgrades watch and flips PR #10 -> needs-checker
+        # Simulate real gh pr list --state open --json (which omits "state")
+        orig_find = self.gh.find_open_pr_for_branch
+        with mock.patch.object(
+            self.gh,
+            "find_open_pr_for_branch",
+            side_effect=lambda r, b: {k: v for k, v in (orig_find(r, b) or {}).items() if k != "state"} or None,
+        ):
+            st = self.tick()  # upgrades watch and flips PR #10 -> needs-checker
         self.assertEqual(self.gh.labels(A, 9), set())
         self.assertEqual(self.gh.labels(A, 10), {"needs-checker"})
         self.assertTrue(st["ci_pending"][f"{A}#9"]["parallel_checker"])
