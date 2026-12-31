@@ -17,7 +17,8 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
   - Everything else follows `VALID_AGENTS` and needed no change: dashboard page, MCP choices, quota refresh, rotation and urgency. Each was read, and most are covered by the new tests.
   - **Verified:** 259/259 tests; 8 new ones in `tests/test_fourth_agy_account.py`. Its saved login exists in Windows Credential Manager and belongs to that email.
   - **Verified live 2026-12-31 14:36 Central:** `get_status` lists it in `valid_agents` and `agent_pool`. A full refresh switched from it to each other agy account and back to it, and read its quota (weekly 99.9%).
-  - **Not verified:** a maker or checker session on it, and its card in Edge.
+  - Its first session started 2026-12-31 14:46 Central: the maker on `lift_log_native` PR 27 moved to it because the locked account was low. Muse had sent that PR back with 2 extra rounds.
+  - **Not verified:** how that session ended, and its card in Edge.
   - **Gotcha when adding an account:** the first new process to start writes the account into `config.json`, and a process still on the old code then rejects the whole file. The runner updates itself when no session is running, but the dashboard does not, so the dashboard and its MCP tools fail with `Invalid agent_pool entry` until `MakerChecker-Dashboard` is rerun. Checked by running the old code on a migrated config.
 - **Five changes against stuck, lost and needlessly escalated items (approved by Nick 2026-12-31): LIVE on the laptop.** How they work: "Upkeep" below.
   - Why: a review with nine simulated failures found that one network drop or one failed session could end in `needs-nick`, that an item without a label was never seen again, and that nothing looked at `master` after a merge.
