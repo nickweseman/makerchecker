@@ -752,6 +752,7 @@
     }
 
     $("kpiReposValue").textContent = `${watched.length} ${watched.length === 1 ? "repo" : "repos"}`;
+    if ($("watchedSummary")) $("watchedSummary").textContent = $("kpiReposValue").textContent;
     $("kpiReposMeta").textContent = `Mode: ${st.config.mode === "round_robin" ? "Round robin" : "Persistent"}`;
 
     // Selectors (keep unsaved edits intact across the 15s auto-refresh)

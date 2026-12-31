@@ -5,7 +5,8 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-31)
 
-- **"Recently Completed" card at the bottom of the dashboard (requested by Nick 2026-12-31).**
+- **Watched Repositories starts closed (requested by Nick 2026-12-31).** The card shows only the repo count; a click opens the add form and the list. It stays open through refreshes and closes again on a page reload. A repo's setup errors are only visible while it is open. Checked in the built-in Chromium, not in Edge.
+- **"Recently Completed" card at the bottom of the dashboard (requested by Nick 2026-12-31): LIVE since 2026-12-31 15:18 Central (`d26b70f`).** The runner updated itself and filled the list with 20 merges. Not yet seen: a new merge being added.
   - Shows the last 20 PRs the runner merged, newest first: link, title, merge time, maker and checker, and how the checks on the default branch ended.
   - `state["completed"]` (`MAX_COMPLETED` in `runner/upkeep.py`), written by `_watch_merge` and kept up to date by `_poll_merges`. `_fill_completed` fills it once per PC from the `auto_merge` lines in `runner.jsonl`, with titles from GitHub (about 16 s). Those older rows name no accounts.
   - **Limit:** a PR merged by hand is not listed. `/api/state` has the list; the MCP tools do not.

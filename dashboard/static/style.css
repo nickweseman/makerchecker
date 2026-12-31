@@ -894,6 +894,16 @@ a.gh-link:hover {
   }
 }
 
+.collapse > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.collapse > summary:hover {
+  color: var(--text);
+}
+
 .watched-list {
   display: flex;
   flex-direction: column;

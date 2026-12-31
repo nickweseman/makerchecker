@@ -241,7 +241,9 @@
           </button>
         </div>
 
-        <div class="repo-picker">
+        <details id="watchedDetails" class="collapse">
+        <summary id="watchedSummary">Repositories</summary>
+        <div class="repo-picker mt-12">
           <input id="repoSearchInput" type="search" placeholder="Filter repos…" autocomplete="off" />
           <select id="repoDropdown">
             <option value="">Loading repositories…</option>
@@ -252,6 +254,7 @@
         <div id="repoAddResult" class="mt-8"></div>
 
         <div id="watchedReposList" class="watched-list mt-12"></div>
+        </details>
       </div>
 
       <div class="card">
