@@ -196,7 +196,7 @@ class TestSelfUpdateWhenIdle(EngineCase):
         data = self.events("self_update")[0]["data"]
         self.assertEqual((data["old_commit"], data["new_commit"]), ("a" * 40, "b" * 40))
 
-    def test_never_while_a_session_runs_or_work_waits(self) -> None:
+    def test_never_while_a_session_runs(self) -> None:
         self.held(A)
         self.gh.add(A, 1, "issue", "needs-maker")
         self.tick()
@@ -206,13 +206,26 @@ class TestSelfUpdateWhenIdle(EngineCase):
         self.eng.state["slots"] = saved
         self.hold[A].set()
         self.settle()
-        for key, value in (("queue", [{"number": 1}]), ("ci_pending", {f"{A}#1": {}})):
-            before, self.eng.state[key] = self.eng.state[key], value
-            self.assertFalse(self.eng.update_if_idle(), key)
-            self.eng.state[key] = before
         self.updater.prepare.assert_not_called()
-        self.eng.state["queue"] = []
         self.assertTrue(self.eng.update_if_idle())
+
+    def test_queued_items_and_ci_watches_do_not_hold_it_back(self) -> None:
+        self.eng.state["queue"] = [{"number": 1}]
+        self.eng.state["ci_pending"] = {f"{A}#1": {}}
+        self.assertTrue(self.eng.update_if_idle())
+        self.updater.restart.assert_called_once()
+
+    def test_loop_updates_before_the_poll_that_would_fill_the_slots(self) -> None:
+        self.gh.add(A, 1, "issue", "needs-maker")
+        order = []
+        self.updater.restart.side_effect = lambda: order.append(("restart", dict(self.eng.state["slots"])))
+        with mock.patch.object(self.eng, "tick", side_effect=lambda: order.append(("poll", None))), \
+                mock.patch.object(loop.time, "sleep"), \
+                mock.patch.object(self.eng, "_sleep_until_next_poll", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.eng.run_forever()
+        self.assertEqual(order, [("restart", {}), ("poll", None)])  # a restart that failed still polls
+        self.updater.restart_failed.assert_called_once()
 
     def test_skip_reason_is_logged_once_and_start_records_the_commit(self) -> None:
         self.updater.prepare.side_effect = selfupdate.UpdateSkipped("the folder has uncommitted changes")

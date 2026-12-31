@@ -2705,8 +2705,9 @@ class RunnerEngine:
                 return
 
     def _is_idle(self) -> bool:
+        """No session is running. Queued items and CI watches do not count: both survive a restart."""
         with self._lock:
-            return not (self.state["slots"] or self._threads or self.state.get("ci_pending") or self.state["queue"])
+            return not (self.state["slots"] or self._threads)
 
     def _note_start(self) -> None:
         """Record which commit this process runs, and what it replaced."""
@@ -2722,7 +2723,8 @@ class RunnerEngine:
     def update_if_idle(self) -> bool:
         """Pull newer runner code and ask Task Scheduler for a fresh runner. True once that is requested.
 
-        Only between polls with an empty queue and nothing in flight, so no round is ever cut short.
+        Only with no session running, so no round is ever cut short. Call it before a poll: the poll
+        fills the free slots from the queue, so after it a busy runner would never be found idle.
         """
         if not self.updater or not self._is_idle():
             return False
@@ -2731,7 +2733,8 @@ class RunnerEngine:
             new = self.updater.prepare()
             if not new:
                 return False
-            self._log(self.state, "self_update", f"Idle and master moved: restarting the runner, {old[:7]} -> {new[:7]}",
+            self._log(self.state, "self_update",
+                      f"No session running and master moved: restarting the runner, {old[:7]} -> {new[:7]}",
                       old_commit=old, new_commit=new)
             self.updater.restart()
             return True
@@ -2747,13 +2750,13 @@ class RunnerEngine:
             self._note_start()
             while True:
                 try:
-                    self.tick()
                     if self.update_if_idle():
                         # The new runner ends this process (--replace). Still here: it did not start, so carry on
                         time.sleep(RESTART_WAIT_SECONDS)
                         self.updater.restart_failed()
                         self._log(self.state, "error", "The new runner did not take over; staying on the old code. "
                                   "Rerun MakerChecker-Runner in Task Scheduler.")
+                    self.tick()
                     sleep_s = float(load_config(self.home).poll_interval_seconds)
                 except KeyboardInterrupt:
                     break
