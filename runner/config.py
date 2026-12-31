@@ -21,8 +21,12 @@ VALID_AGENTS = (
     "agy:trumpernickel2@yahoo.com",
     "agy:controlman756@gmail.com",
     "agy:nick.weseman@gmail.com",
+    "agy:hunt4332yes@gmail.com",
     "grok",
 )
+
+# Accounts added after agent_pool existed. Each joins an existing config's pool once; removing it later sticks.
+POOL_MIGRATIONS = ("grok", "agy:hunt4332yes@gmail.com")
 
 DEFAULT_GROK_MODEL = "grok-4.7"
 # Included in the Grok Build Premium pool; third-party models bill at API list price and are forbidden.
@@ -37,8 +41,9 @@ VALID_MODES = ("persistent", "round_robin")
 
 # Promo or subscription end dates; quota left after them is lost, so they can shorten the burn deadline
 ACCOUNT_EXPIRES_ON: dict[str, str] = {
-    VALID_AGENTS[1]: "2027-01-15",
-    VALID_AGENTS[2]: "2027-03-14",
+    "agy:trumpernickel2@yahoo.com": "2027-01-15",
+    "agy:controlman756@gmail.com": "2027-03-14",
+    "agy:hunt4332yes@gmail.com": "2027-02-28",
     "grok": "2027-01-13",
 }
 
@@ -220,7 +225,7 @@ class RunnerConfig:
     quota_refresh_requested_at: str = ""  # set by the dashboard's Refresh All button
     burn_warning_pct_per_hour: float = 2.0  # above this, quota will probably expire unused
     grok_model: str = DEFAULT_GROK_MODEL
-    pool_migrated_agents: list[str] = field(default_factory=lambda: ["grok"])
+    pool_migrated_agents: list[str] = field(default_factory=lambda: list(POOL_MIGRATIONS))
     max_open_prs_per_repo: int = 1  # a new issue waits while this many are unfinished in its repo; 0 = no limit
     second_opinion: bool = True  # another agent looks at each escalation before Nick is emailed
 
@@ -320,10 +325,12 @@ def load_config(home: Path | None = None) -> RunnerConfig:
         return RunnerConfig()
     cfg = RunnerConfig.from_dict(raw)
     migrated = False
-    if "grok" not in cfg.pool_migrated_agents:
-        if "grok" not in cfg.agent_pool:
-            cfg.agent_pool.append("grok")
-        cfg.pool_migrated_agents.append("grok")
+    for agent in POOL_MIGRATIONS:
+        if agent in cfg.pool_migrated_agents:
+            continue
+        if agent not in cfg.agent_pool:
+            cfg.agent_pool.append(agent)
+        cfg.pool_migrated_agents.append(agent)
         migrated = True
     errors = cfg.validate()
     if errors:

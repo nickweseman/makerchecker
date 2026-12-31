@@ -74,6 +74,14 @@ ACCOUNT_METADATA: dict[str, dict[str, Any]] = {
         "expires_on": None,
         "severity": "ok",
     },
+    "agy:hunt4332yes@gmail.com": {
+        "label": "agy — hunt4332yes@gmail.com",
+        "provider": "agy",
+        "email": "hunt4332yes@gmail.com",
+        "clock_note": "$9.99 x 2 promo expires Feb 28, 2027",
+        "expires_on": ACCOUNT_EXPIRES_ON["agy:hunt4332yes@gmail.com"],
+        "severity": "info",
+    },
     "grok": {
         "label": "Grok Build",
         "provider": "grok",

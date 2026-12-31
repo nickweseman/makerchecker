@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from runner import config, quota, urgency
 from tests.test_quota_refresh import QuotaCase, ago
-from tests.test_slots import A, AGY1, AGY2, AGY3
+from tests.test_slots import A, AGY1, AGY2, AGY3, AGY4
 
 NOW = datetime(2026, 12, 30, 16, 0, tzinfo=timezone.utc)
 
@@ -28,10 +28,10 @@ def snap(agent: str, weekly: float, hours: float, short: float = 100.0, checked_
 
 
 def seeded(**kw) -> dict:
-    """The accounts as seen on 2026-12-30."""
+    """The accounts as seen on 2026-12-30, plus made-up low-urgency figures for the later AGY4."""
     return {"claude": snap("claude", 69.0, 95, 91.0, **kw), AGY1: snap(AGY1, 81.6, 94, 93.6, **kw),
             AGY2: snap(AGY2, 43.8, 26, **kw), AGY3: snap(AGY3, 89.3, 94, **kw),
-            "grok": snap("grok", 50.0, 120, **kw)}
+            "grok": snap("grok", 50.0, 120, **kw), AGY4: snap(AGY4, 20.0, 94, **kw)}
 
 
 class TestBurnMath(unittest.TestCase):
@@ -113,7 +113,7 @@ class TestDashboardUrgency(QuotaCase):
     def test_a1_controlman_is_use_next_with_the_highest_rate(self) -> None:
         p = self.payload(seeded())
         self.assertEqual(p["use_next"], AGY2)
-        self.assertEqual(p["urgency_order"], [AGY2, AGY3, AGY1, "claude", "grok"])
+        self.assertEqual(p["urgency_order"], [AGY2, AGY3, AGY1, "claude", "grok", AGY4])
         rates = {a: u["pct_per_hour"] for a, u in p["quota_urgency"].items()}
         self.assertEqual(max(rates, key=rates.get), AGY2)
         self.assertIn("Burn 1.7%/hr", p["quota_urgency"][AGY2]["text"])

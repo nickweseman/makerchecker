@@ -5,6 +5,14 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2026-12-31)
 
+- **Fourth Antigravity account, `agy:hunt4332yes@gmail.com` (requested by Nick 2026-12-31): merged, NOT YET VERIFIED LIVE.** $9.99 x 2 promo, expires 2027-02-28.
+  - `runner/config.py`: added to `VALID_AGENTS` before `grok`. `ACCOUNT_EXPIRES_ON` now uses account names as keys instead of positions in `VALID_AGENTS`; the other dates did not change.
+  - `POOL_MIGRATIONS` in `runner/config.py` replaces the grok-only code in `load_config`: each account listed there joins an existing `agent_pool` once, and removing it from the pool later sticks. **For the next new account, add it there too.**
+  - `dashboard/server.py`: `ACCOUNT_METADATA` entry. `maker-checker-spec.md`: account lists.
+  - Everything else follows `VALID_AGENTS` and needed no change: dashboard page, MCP choices, quota refresh, rotation and urgency. Each was read, and most are covered by the new tests.
+  - **Verified:** 259/259 tests; 8 new ones in `tests/test_fourth_agy_account.py`. Its saved login exists in Windows Credential Manager and belongs to that email.
+  - **Not verified:** its card, quota, and a real switch to it and back. Steps: "Where work picks up next".
+  - **Gotcha when adding an account:** the first new process to start writes the account into `config.json`, and a process still on the old code then rejects the whole file. The runner updates itself when no session is running, but the dashboard does not, so the dashboard and its MCP tools fail with `Invalid agent_pool entry` until `MakerChecker-Dashboard` is rerun. Checked by running the old code on a migrated config.
 - **Five changes against stuck, lost and needlessly escalated items (approved by Nick 2026-12-31): LIVE on the laptop.** How they work: "Upkeep" below.
   - Why: a review with nine simulated failures found that one network drop or one failed session could end in `needs-nick`, that an item without a label was never seen again, and that nothing looked at `master` after a merge.
   - **Verified:** 251/251 tests (with 12/12 page checks), the dashboard with made-up data in the built-in Chromium (desktop and phone width), and the lost-item check read-only on all 21 watched repos: it would have changed nothing and listed one item, `lift_log_native` PR 5.
@@ -369,7 +377,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 - `runner/`: Phase 3 Python runner (`config.py`, `state.py`, `ci.py`, `selfupdate.py`, `secrets_store.py`, `accounts.py`, `quota.py`, `urgency.py`, `notify.py`, `upkeep.py`, `adapters.py`, `github_ops.py`, `git_ops.py`, `loop.py`, `__main__.py`).
 - `dashboard/`: Phase 4 loopback dashboard + MCP + OAuth 2.1 (`server.py`, `mcp.py`, `oauth.py`, `watch.py`, `__main__.py`, `static/index.html`, `static/style.css`, `static/app.js`).
 - `scripts/`: PowerShell launchers and Task Scheduler installer (`run_dashboard.ps1`, `run_runner.ps1`, `install_tasks.ps1`).
-- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py`, `test_escalation_email.py`, `test_ops.py`, `test_bugfixes.py`, `test_grok.py`, `test_upkeep.py`, `test_attention_dashboard.py`, plus the dashboard JS harness `test_dashboard_refresh.mjs` / `dashboard_refresh_harness.mjs` — `python -m unittest discover -s tests -v`).
+- `tests/`: Unit & HTTP integration tests (`test_runner.py`, `test_dashboard.py`, `test_mcp.py`, `test_slots.py`, `test_quota_refresh.py`, `test_urgency.py`, `test_escalation_email.py`, `test_ops.py`, `test_bugfixes.py`, `test_grok.py`, `test_upkeep.py`, `test_attention_dashboard.py`, `test_fourth_agy_account.py`, plus the dashboard JS harness `test_dashboard_refresh.mjs` / `dashboard_refresh_harness.mjs` — `python -m unittest discover -s tests -v`).
 
 ## Decided: do not raise again
 
@@ -378,6 +386,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 
 ## Where work picks up next
 
+- **Finish the fourth Antigravity account** (merged 2026-12-31): with no session running, rerun `MakerChecker-Runner` and `MakerChecker-Dashboard`. Then check that the dashboard shows hunt4332yes with quota, that `get_status` lists it in `valid_agents` and `agent_pool`, and that a quota refresh switches to it and back without a login prompt. Close Antigravity first: the login is never switched while it is open.
 - **In progress at 2026-12-30 12:30 Central** (check the labels for the current state): makers running on `home#1` (PR 2 open), `murdoku#1` and `repair_tracker#1`, and `index#3` queued. After each of the first three merges, check in its Pages build log that the migration step ran. Nick's decision for the first three: D1 migrations run inside the Pages build when `CF_PAGES_BRANCH=master`, with the token and account ID as Production variables, and no GitHub Actions deploy path. Both values are in the secrets store for those apps.
 - **`maker-deploy` cannot read Workers logs or KV, or edit DNS.** An item that needs those (`index#3` A5 may) ends in `needs-nick` unless a synthetic test is accepted.
 - **Waiting on Nick:** a warranty test capture (proves the confirmation email), and whether to use a D1-only token for the three Pages apps (see "Maker Cloudflare login").

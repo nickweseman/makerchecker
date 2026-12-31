@@ -12,7 +12,7 @@ from unittest import mock
 
 from dashboard.server import DashboardApp
 from runner import accounts, adapters, config, quota, urgency
-from tests.test_slots import A, AGY1, AGY2, AGY3, EngineCase
+from tests.test_slots import A, AGY1, AGY2, AGY3, AGY4, EngineCase
 
 
 class TestGrokConfigAndMigration(unittest.TestCase):
@@ -49,7 +49,7 @@ class TestGrokConfigAndMigration(unittest.TestCase):
             loaded = config.load_config(home)
             self.assertEqual(loaded.maker, AGY1)
             self.assertEqual(loaded.checker, "claude")
-            self.assertEqual(loaded.agent_pool, ["claude", AGY1, AGY2, AGY3, "grok"])
+            self.assertEqual(loaded.agent_pool, ["claude", AGY1, AGY2, AGY3, "grok", AGY4])
             self.assertIn("grok", loaded.pool_migrated_agents)
 
             # Persisted on disk with migration marker
@@ -323,7 +323,7 @@ class TestGrokFamilyRankingAndDashboard(EngineCase):
             grok_quota_fn=lambda: quota.QuotaCheckResult("grok", True, windows=[quota.QuotaWindow("weekly", 95.0, "2027-01-06T21:41:50Z", 15.0)]),
         )
         payload = app.refresh_active_quotas()
-        self.assertEqual(len(payload["valid_agents"]), 5)
+        self.assertEqual(len(payload["valid_agents"]), 6)
         self.assertIn("grok", payload["valid_agents"])
         self.assertIn("grok", payload["accounts"])
         self.assertEqual(payload["quotas"]["grok"]["windows"][0]["remaining_pct"], 95.0)

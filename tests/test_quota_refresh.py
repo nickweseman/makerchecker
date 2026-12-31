@@ -8,7 +8,7 @@ from unittest import mock
 
 from dashboard.server import DashboardApp
 from runner import accounts, config, quota
-from tests.test_slots import A, AGY1, AGY2, AGY3, EngineCase
+from tests.test_slots import A, AGY1, AGY2, AGY3, AGY4, EngineCase
 
 
 def ago(**kw) -> str:
@@ -50,7 +50,7 @@ class TestRefreshAll(QuotaCase):
         self.assertTrue(status[AGY3]["never_checked"])
         self.assertIsNone(payload["quotas"][AGY3])
 
-    def test_a2_button_refreshes_all_four_once(self) -> None:
+    def test_a2_button_refreshes_every_account_once(self) -> None:
         app = self.app()
         self.assertTrue(app.request_quota_refresh()["quota_refresh"]["waiting_for_runner"])
         self.eng.refresh_quotas_if_due(config.load_config(self.home), self.eng.state)
@@ -103,7 +103,7 @@ class TestRefreshAll(QuotaCase):
         st = self.tick()
         self.assertEqual(self.active, running_login)
         self.assertEqual(sorted(self.quota_calls), sorted([("claude", True), (AGY2, False), ("grok", True)]))  # False = may not switch
-        self.assertEqual(st["quota_refresh"]["pending"], [AGY1, AGY3])
+        self.assertEqual(st["quota_refresh"]["pending"], [AGY1, AGY3, AGY4])
         self.assertIn("Not checked: agy login is in use", self.snaps()[AGY3]["last_error"])
 
         self.hold[A].set()

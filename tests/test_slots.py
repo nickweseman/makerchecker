@@ -16,7 +16,7 @@ from runner import accounts, adapters, ci, config, git_ops, loop, quota, state
 from runner.github_ops import QueueItem
 
 A, B, C = "o/alpha", "o/beta", "o/gamma"
-AGY1, AGY2, AGY3 = [a for a in config.VALID_AGENTS if config.is_agy_agent(a)]
+AGY1, AGY2, AGY3, AGY4 = [a for a in config.VALID_AGENTS if config.is_agy_agent(a)]
 SHA = "a" * 40
 NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
 SUPERSEDED = "Canceling since a higher priority waiting request for ios-refs/pull/6/merge exists"
@@ -536,7 +536,7 @@ class TestAccountPool(EngineCase):
         self.assertNotEqual(pair["maker"], pair["checker"])
 
     def test_locked_pair_parks_only_when_every_agy_account_is_low(self) -> None:
-        for agent in (AGY1, AGY2, AGY3):
+        for agent in (AGY1, AGY2, AGY3, AGY4):
             self.low_quota(agent)
         self.gh.add(A, 2, "pr", "needs-maker", branch="mc/issue-1", body="Closes #1")
         self.eng.state["item_history"][f"{A}#1"] = {"locked_assignment": {"maker": "claude", "checker": AGY1}}

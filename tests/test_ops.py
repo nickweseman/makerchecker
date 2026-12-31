@@ -14,7 +14,7 @@ from unittest import mock
 from runner import __main__ as cli
 from runner import adapters, config, loop, quota, secrets_store, selfupdate
 from runner.github_ops import GitHubClient
-from tests.test_slots import A, B, AGY1, AGY2, AGY3, NOT_ACQUIRED, SHA, EngineCase, job_json, run_json
+from tests.test_slots import A, B, AGY1, AGY2, AGY3, AGY4, NOT_ACQUIRED, SHA, EngineCase, job_json, run_json
 
 FAR = "2099-01-01T00:00:00Z"
 
@@ -63,10 +63,10 @@ class TestRotation(RotationCase):
         self.low_quota("claude")
         self.fix_round(AGY1, "claude", "needs-checker")
         self.assertEqual(self.sessions[0][1], "checker")
-        self.assertIn(self.sessions[0][0], (AGY2, AGY3))
+        self.assertIn(self.sessions[0][0], (AGY2, AGY3, AGY4))
 
     def test_waiting_item_starts_when_any_account_recovers_and_low_ones_are_not_rechecked(self) -> None:
-        self.low_quota(AGY1, AGY2, AGY3)
+        self.low_quota(AGY1, AGY2, AGY3, AGY4)
         st = self.fix_round(AGY1, "claude")
         self.assertEqual((self.sessions, st["parked"][self.KEY]["kind"]), ([], "quota"))
         calls = len(self.quota_calls)

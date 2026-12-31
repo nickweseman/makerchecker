@@ -86,12 +86,13 @@ selector with exactly these choices:
 - agy — trumpernickel2@yahoo.com
 - agy — controlman756@gmail.com (confirmed by Nick Dec 27, 2026)
 - agy — nick.weseman@gmail.com
+- agy — hunt4332yes@gmail.com (added by Nick Dec 31, 2026)
 - Grok Build (`grok`, 14-day Premium trial expiring Jan 13, 2027; pinned to trial-included Grok/Composer models only)
 
-These are Nick's three captured Antigravity switching accounts. Note the
+These are Nick's four captured Antigravity switching accounts. Note the
 account clocks: trumpernickel2's $1.99 promo expires ~mid-Jan 2027 then drops
 to free; controlman756 is $4.99 x 3, cancel after the third charge (~Mar 14,
-2027). Dashboard should show those dates so a dead account isn't selected
+2027); hunt4332yes is a $9.99 x 2 promo that expires Feb 28, 2027. Dashboard should show those dates so a dead account isn't selected
 silently.
 
 Dashboard behavior:
@@ -398,7 +399,8 @@ continue — Nick's standard phase-end handoff.
 - Dashboard at makerchecker.nickweseman.com; repo `makerchecker`;
   first target Lift Log. Muse is spec-only for the build.
 - Maker/checker selectors: Claude or agy on trumpernickel2@yahoo.com,
-  controlman756@gmail.com, nick.weseman@gmail.com. agy-vs-agy allowed;
+  controlman756@gmail.com, nick.weseman@gmail.com (hunt4332yes@gmail.com
+  added Dec 31, 2026). agy-vs-agy allowed;
   identical choice blocked.
 - Assignment mode setting: Persistent (default) or Round robin.
 - Intake always straight-to-maker. Runner auto-merges on checker approval.
