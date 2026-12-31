@@ -298,7 +298,7 @@ class TestCiPending(EngineCase):
         self.gh.runs[1000001] = run_json(1000001, conclusion="cancelled", attempt=4)
         st = self.tick()
         self.assertEqual(self.gh.reruns, [1000001] * 3)
-        self.assertEqual(self.gh.labels(A, 2), {"needs-nick"})
+        self.assertEqual(self.gh.labels(A, 2), {"ci-blocked"})
         self.assertEqual(st["ci_pending"], {})
         evidence = self.gh.comments[-1][2]
         self.assertIn(NOT_ACQUIRED, evidence)

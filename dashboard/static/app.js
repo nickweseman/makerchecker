@@ -292,6 +292,39 @@
     return hr < 48 ? `${hr}h ago` : `${Math.floor(hr / 24)}d ago`;
   }
 
+  function lanePillClass(status, isBuild = false, nonBlocking = false) {
+    if (status === "green") return "pill-ok";
+    if (status === "pending" || status === "none" || !status) return "pill-muted";
+    if (status === "failed") return isBuild || !nonBlocking ? "pill-err" : "pill-warn";
+    return "pill-warn";
+  }
+
+  function laneStatusText(status) {
+    if (!status || status === "none") return "none";
+    if (status === "capacity") return "no machine";
+    return status;
+  }
+
+  function renderLaneStatusPills(buildStatus, testStatus, artifactDeliverable = false, testsGate = false) {
+    const b = buildStatus && buildStatus !== "none" ? buildStatus : "";
+    const t = testStatus && testStatus !== "none" ? testStatus : "";
+    if (!b && !t) return "";
+    const nonBlocking = Boolean(artifactDeliverable && !testsGate);
+    const pills = [];
+    if (b) {
+      pills.push(
+        `<span class="pill ${lanePillClass(b, true, false)} pill-xs">Artifact: ${escapeHtml(laneStatusText(b))}</span>`
+      );
+    }
+    if (t) {
+      const suffix = nonBlocking && t !== "green" && t !== "pending" ? " (non-blocking)" : "";
+      pills.push(
+        `<span class="pill ${lanePillClass(t, false, nonBlocking)} pill-xs">Tests: ${escapeHtml(laneStatusText(t))}${suffix}</span>`
+      );
+    }
+    return pills.join(" ");
+  }
+
   function renderSlot(f, ciPendingMap = {}) {
     const locked = f.locked_assignment || {};
     const num = f.pr_number || f.issue_number;
@@ -303,7 +336,11 @@
     const roleText = role === "verify" ? "fast-lane tests" : f.role;
     const elapsed = formatElapsed(f.started_at);
     const slotKey = `${f.repo}#${f.issue_number || f.pr_number}`;
-    const hasCiWait = Boolean(ciPendingMap && ciPendingMap[slotKey]);
+    const ciWait = ciPendingMap && ciPendingMap[slotKey];
+    const hasCiWait = Boolean(ciWait);
+    const lanePills = ciWait
+      ? renderLaneStatusPills(ciWait.build_status, ciWait.test_status, ciWait.artifact_deliverable, ciWait.tests_gate)
+      : "";
     return `
       <div class="inflight-card">
         <div class="inflight-top">
@@ -314,7 +351,8 @@
             <div class="small muted">Slot ${escapeHtml(f.slot || 1)} · started ${escapeHtml(formatCentralTime(f.started_at || "", true))}${elapsed ? ` (${elapsed} elapsed)` : ""}</div>
           </div>
           <div class="row-gap">
-            ${hasCiWait ? `<span class="pill pill-muted pill-xs">CI waiting in parallel</span>` : ""}
+            ${lanePills}
+            ${hasCiWait && !lanePills ? `<span class="pill pill-muted pill-xs">CI waiting in parallel</span>` : ""}
             <span class="pill pill-running"><span class="dot"></span>${escapeHtml(roleText)} · round ${escapeHtml(f.round)}</span>
           </div>
         </div>
@@ -338,14 +376,51 @@
   }
 
   function renderCiWait([key, w], slotByItemKey = {}) {
-    const runs = (w.runs || [])
-      .map((r) => {
-        const tries = ((w.reruns || {})[r.id] || {}).count || 0;
-        const cls = r.outcome === "green" ? "pill-ok" : r.outcome === "pending" ? "pill-muted" : "pill-warn";
-        const text = `${r.name}: ${r.outcome === "capacity" ? "no machine available" : r.outcome}${tries ? ` (re-run ${tries}/3)` : ""}`;
-        return `<a class="pill ${cls} pill-xs" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(text)}</a>`;
-      })
-      .join(" ");
+    const renderRunPill = (r) => {
+      const tries = ((w.reruns || {})[r.id] || {}).count || 0;
+      const cls = r.outcome === "green" ? "pill-ok" : r.outcome === "pending" ? "pill-muted" : r.outcome === "real" ? "pill-err" : "pill-warn";
+      const text = `${r.name}: ${r.outcome === "capacity" ? "no machine available" : r.outcome}${tries ? ` (re-run ${tries}/3)` : ""}`;
+      return `<a class="pill ${cls} pill-xs" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(text)}</a>`;
+    };
+    const lanes = w.ci_lanes && typeof w.ci_lanes === "object" ? w.ci_lanes : null;
+    const buildLane = lanes && lanes.build ? lanes.build : null;
+    const testLane = lanes && lanes.test ? lanes.test : null;
+    const hasLanes = Boolean(
+      (buildLane && (buildLane.runs || []).length) ||
+      (testLane && (testLane.runs || []).length) ||
+      (w.build_status && w.build_status !== "none") ||
+      (w.test_status && w.test_status !== "none")
+    );
+    const nonBlockingTests = Boolean(w.artifact_deliverable && !w.tests_gate);
+    let runsHtml = "";
+    if (w.status === "green") {
+      runsHtml = `<span class="pill pill-ok pill-xs">CI green, fast-lane tests next</span>`;
+    } else if (hasLanes) {
+      const bStatus = (buildLane && buildLane.status) || w.build_status || "none";
+      const tStatus = (testLane && testLane.status) || w.test_status || "none";
+      const bRuns = ((buildLane && buildLane.runs) || []).map(renderRunPill).join(" ");
+      const tRuns = ((testLane && testLane.runs) || []).map(renderRunPill).join(" ");
+      const parts = [];
+      if (bStatus !== "none" || bRuns) {
+        parts.push(
+          `<div class="row-gap mt-8"><span class="small muted">Build / Artifact:</span>` +
+            `<span class="pill ${lanePillClass(bStatus, true, false)} pill-xs">${escapeHtml(laneStatusText(bStatus))}</span>` +
+            `${bRuns}</div>`
+        );
+      }
+      if (tStatus !== "none" || tRuns) {
+        const suffix = nonBlockingTests && tStatus !== "green" && tStatus !== "pending" ? " (non-blocking)" : "";
+        parts.push(
+          `<div class="row-gap mt-8"><span class="small muted">Tests:</span>` +
+            `<span class="pill ${lanePillClass(tStatus, false, nonBlockingTests)} pill-xs">${escapeHtml(laneStatusText(tStatus))}${suffix}</span>` +
+            `${tRuns}</div>`
+        );
+      }
+      runsHtml = parts.join("");
+    } else {
+      const runs = (w.runs || []).map(renderRunPill).join(" ");
+      runsHtml = runs || `<span class="small muted">Looking for its CI runs…</span>`;
+    }
     const url = ghIssueUrl(w.repo, w.number, w.kind === "pr");
     const waitingFor = formatElapsed(w.since);
     const checkedAgo = formatElapsed(w.last_checked_at);
@@ -363,7 +438,8 @@
         <div>
           <a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(key)}</a>
           <span class="small muted">${waitingFor ? `waiting ${escapeHtml(waitingFor)}` : "waiting"}${checkedAgo ? ` · checked ${escapeHtml(checkedAgo)} ago` : ""}</span>
-          <div class="row-gap mt-8">${checkerPill}${w.status === "green" ? `<span class="pill pill-ok pill-xs">CI green, fast-lane tests next</span>` : runs || `<span class="small muted">Looking for its CI runs…</span>`}</div>
+          ${checkerPill ? `<div class="row-gap mt-8">${checkerPill}</div>` : ""}
+          ${hasLanes ? runsHtml : `<div class="row-gap mt-8">${runsHtml}</div>`}
         </div>
       </div>`;
   }
@@ -539,6 +615,7 @@
     // KPI Summary Strip
     const watched = st.config.watched_repos || [];
     const qItems = st.queue || [];
+    const needsNickItems = st.needs_nick || [];
     const parkedEntries = Object.entries(st.parked || {});
     const slots = Object.entries(st.slots || {}).sort((x, y) => x[0] - y[0]).map(([, f]) => f);
     const ciEntries = Object.entries(st.ci_pending || {});
@@ -556,9 +633,54 @@
         : "No session running") + (ciEntries.length ? ` · ${ciEntries.length} waiting on CI` : "");
 
     $("kpiQueueValue").textContent = `${qItems.length} queued`;
-    $("kpiQueueMeta").textContent = parkedEntries.length
-      ? `${parkedEntries.length} parked — attention available`
-      : "0 parked items";
+    $("kpiQueueMeta").textContent =
+      (needsNickItems.length ? `${needsNickItems.length} needs-nick · ` : "") +
+      (parkedEntries.length ? `${parkedEntries.length} parked` : "0 parked items");
+
+    // Needs Nick (Pinned Top Section)
+    const nnCount = $("needsNickCount");
+    if (nnCount) {
+      nnCount.textContent = `${needsNickItems.length} ${needsNickItems.length === 1 ? "item" : "items"}`;
+      nnCount.className = "pill pill-xs " + (needsNickItems.length ? "pill-err" : "pill-ok");
+    }
+    const nnBox = $("needsNickBox");
+    if (nnBox) {
+      if (needsNickItems.length === 0) {
+        nnBox.className = "empty-state";
+        nnBox.textContent = "No items blocked on Nick — all clear.";
+      } else {
+        nnBox.className = "watched-list";
+        nnBox.innerHTML = needsNickItems
+          .map((n) => {
+            const url = n.url || ghIssueUrl(n.repo, n.number, n.kind === "pr");
+            const age = formatElapsed(n.parked_at);
+            const parkedCt = formatCentralTime(n.parked_at || "", true);
+            const rounds = Number(n.rounds_used) || 0;
+            const cat = n.reason_category || "needs decision";
+            return `
+              <div class="parked-item">
+                <div>
+                  <div class="row-gap">
+                    <a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(n.repo)}#${escapeHtml(n.number)}</strong></a>
+                    <span class="pill pill-err pill-xs">${escapeHtml(cat)}</span>
+                    ${rounds ? `<span class="pill pill-muted pill-xs">${rounds} ${rounds === 1 ? "round" : "rounds"}</span>` : ""}
+                    <span class="small muted">${parkedCt ? `parked ${escapeHtml(parkedCt)}` : "parked"}${age ? ` (${escapeHtml(age)} ago)` : ""}</span>
+                  </div>
+                  ${n.title ? `<div class="mt-8">${escapeHtml(n.title)}</div>` : ""}
+                  ${n.reason ? `<div class="small muted mt-8">${escapeHtml(n.reason)}</div>` : ""}
+                  ${n.verdict_summary ? `<div class="small muted mt-8"><code>${escapeHtml(n.verdict_summary)}</code></div>` : ""}
+                </div>
+                <div class="row-gap">
+                  <button class="btn btn-primary btn-sm" data-nn-action="needs-maker" data-nn-repo="${escapeHtml(n.repo)}" data-nn-num="${escapeHtml(n.number)}" data-nn-kind="${escapeHtml(n.kind || "pr")}">Flip → needs-maker</button>
+                  <button class="btn btn-secondary btn-sm" data-nn-action="needs-checker" data-nn-repo="${escapeHtml(n.repo)}" data-nn-num="${escapeHtml(n.number)}" data-nn-kind="${escapeHtml(n.kind || "pr")}">Flip → needs-checker</button>
+                  <button class="btn btn-ghost btn-sm" data-nn-action="park" data-nn-repo="${escapeHtml(n.repo)}" data-nn-num="${escapeHtml(n.number)}" data-nn-kind="${escapeHtml(n.kind || "pr")}">Park</button>
+                  <button class="btn btn-danger btn-sm" data-nn-action="close" data-nn-repo="${escapeHtml(n.repo)}" data-nn-num="${escapeHtml(n.number)}" data-nn-kind="${escapeHtml(n.kind || "pr")}">Close</button>
+                </div>
+              </div>`;
+          })
+          .join("");
+      }
+    }
 
     $("kpiReposValue").textContent = `${watched.length} ${watched.length === 1 ? "repo" : "repos"}`;
     $("kpiReposMeta").textContent = `Mode: ${st.config.mode === "round_robin" ? "Round robin" : "Persistent"}`;
@@ -666,13 +788,19 @@
           } else if (p.kind === "preexisting") {
             const num = p.issue_number || p.pr_number;
             actionBtn = `<button class="btn btn-primary btn-sm" data-confirm-repo="${escapeHtml(p.repo)}" data-confirm-num="${escapeHtml(num)}">Confirm &amp; Start</button>`;
+          } else if (p.kind === "ci_blocked") {
+            const num = p.pr_number || p.number || p.issue_number;
+            const kind = p.pr_number ? "pr" : "issue";
+            actionBtn = `<button class="btn btn-primary btn-sm" data-authorize-repo="${escapeHtml(p.repo)}" data-authorize-num="${escapeHtml(num)}" data-authorize-kind="${escapeHtml(kind)}">Authorize +2 Rounds</button>`;
           }
+          const kindLabel = p.kind === "ci_blocked" ? "ci-blocked" : p.kind || "parked";
+          const kindCls = p.kind === "ci_blocked" ? "pill-accent" : "pill-warn";
           return `
             <div class="parked-item">
               <div>
                 <div class="row-gap">
                   <strong>${escapeHtml(key)}</strong>
-                  <span class="pill pill-warn pill-xs">${escapeHtml(p.kind || "parked")}</span>
+                  <span class="pill ${kindCls} pill-xs">${escapeHtml(kindLabel)}</span>
                 </div>
                 <div class="small muted mt-8">${escapeHtml(p.reason || "")}</div>
                 ${p.reset_time ? `<div class="small muted">Resets: ${escapeHtml(formatCentralTime(p.reset_time, true))}</div>` : ""}
@@ -757,6 +885,7 @@
                 </div>
               </div>
               <div class="row-gap">
+                ${renderLaneStatusPills(q.build_status, q.test_status, q.artifact_deliverable, false)}
                 ${q.fast_lane ? `<span class="pill pill-warn pill-xs">fast-lane</span>` : ""}
                 <span class="pill ${labelCls} pill-xs">${escapeHtml(q.action_label)}</span>
               </div>
@@ -985,6 +1114,36 @@
     }
   });
 
+  $("needsNickBox")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-nn-action]");
+    if (!btn) return;
+    const action = btn.getAttribute("data-nn-action");
+    const repo = btn.getAttribute("data-nn-repo");
+    const number = Number(btn.getAttribute("data-nn-num"));
+    const kind = btn.getAttribute("data-nn-kind") || "pr";
+    btn.disabled = true;
+    clearBanner();
+    try {
+      const st = await apiFetch("/api/needs-nick/action", {
+        method: "POST",
+        body: JSON.stringify({ repo, number, kind, action, extra_rounds: action === "needs-maker" || action === "needs-checker" ? 2 : 0 }),
+      });
+      renderState(st);
+      const msg =
+        action === "needs-maker"
+          ? `Flipped ${repo}#${number} to needs-maker (+2 extra rounds authorized).`
+          : action === "needs-checker"
+          ? `Flipped ${repo}#${number} to needs-checker.`
+          : action === "park"
+          ? `Parked ${repo}#${number} (removed needs-nick).`
+          : `Closed ${repo}#${number}.`;
+      showBanner(msg, "ok");
+    } catch (err) {
+      btn.disabled = false;
+      showBanner(err.message, "err");
+    }
+  });
+
   $("parkedBox").addEventListener("click", async (e) => {
     const reassignBtn = e.target.closest("[data-reassign]");
     if (reassignBtn) {
@@ -1012,6 +1171,23 @@
         });
         renderState(st);
         showBanner(`Confirmed pre-existing item ${repo}#${number}; runner will pick it up on next poll.`, "ok");
+      } catch (err) {
+        showBanner(err.message, "err");
+      }
+      return;
+    }
+    const authBtn = e.target.closest("[data-authorize-repo]");
+    if (authBtn) {
+      const repo = authBtn.getAttribute("data-authorize-repo");
+      const number = Number(authBtn.getAttribute("data-authorize-num"));
+      const kind = authBtn.getAttribute("data-authorize-kind") || "pr";
+      try {
+        const st = await apiFetch("/api/parked/authorize-rounds", {
+          method: "POST",
+          body: JSON.stringify({ repo, number, kind, extra_rounds: 2, target_label: kind === "pr" ? "needs-checker" : "needs-maker" }),
+        });
+        renderState(st);
+        showBanner(`Authorized +2 extra rounds for ${repo}#${number} (CI capacity blocker).`, "ok");
       } catch (err) {
         showBanner(err.message, "err");
       }

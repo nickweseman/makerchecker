@@ -16,9 +16,72 @@ from .config import DEFAULT_GROK_MODEL, INCLUDED_GROK_MODELS, NO_WINDOW, get_rep
 from .quota import clean_claude_env, clean_grok_env, find_agy_exe, find_claude_exe, find_grok_exe
 
 _VERDICT_RE = re.compile(r"^VERDICT:\s*(APPROVED|DEFECTS|NEEDS-NICK)$")
+_BLOCKER_KIND_RE = re.compile(r"^BLOCKER_KIND:\s*(CI_ONLY|CODE)\s*$", re.MULTILINE)
 _MAKER_STATUS_RE = re.compile(r"^MAKER_STATUS:\s*(READY|CI_PENDING|NEEDS-NICK)$")
 _CI_RUNS_RE = re.compile(r"^CI_RUNS:\s*(.*)$", re.MULTILINE)
 GROK_CHECKER_DISALLOWED_TOOLS = "StrReplace,Write,Delete,EditNotebook"
+
+_ARTIFACT_ISSUE_RE = re.compile(
+    r"\b(?:downloadable\s+(?:ipa|apk|binary|artifact)|\.ipa\b|\.apk\b|"
+    r"plain\s+ipa\b|ipa\s+artifact|apk\s+artifact|sidestore|device[\s-]*test(?:ing|s)?|"
+    r"deliverable\s*[:\-\*]*\s*`?downloadable\s+artifact)\b",
+    re.IGNORECASE,
+)
+_NATIVE_REPO_RE = re.compile(r"(?:^|/)(?:.*_native|.*-native|.*-ios|.*-android)$", re.IGNORECASE)
+_TESTS_GATE_RE = re.compile(
+    r"\b(?:tests?\s+gate|simulator\s+tests?\s+gate|ui\s+tests?\s+gate|"
+    r"tests?\s+must\s+(?:pass|gate)|require\s+passing\s+(?:simulator|ui|unit)?\s*tests?)\b",
+    re.IGNORECASE,
+)
+_NO_CODE_DEFECTS_RE = re.compile(
+    r"\b(?:no\s+blocking\s+code\s+defects?|no\s+code\s+defects?|"
+    r"infrastructure\s+failure,\s+not\s+a\s+test\s+failure|"
+    r"blocker\s*(?:=|is)\s*ci\s+capacity)\b",
+    re.IGNORECASE,
+)
+_CI_CAPACITY_TEXT_RE = re.compile(
+    r"\b(?:not\s+acquired\s+by\s+runner|no\s+ios\s+job\s+ran|mac\s*os\s+(?:runner|queue)|"
+    r"ci\s+capacity|0\s+artifacts|no\s+ipa\s+artifact|never\s+found\s+a\s+machine|"
+    r"all\s+(?:three|two|\d+)\s+jobs\s+cancelled)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_artifact_deliverable(
+    issue_title: str, issue_body: str, repo: str = "", labels: list[str] | None = None
+) -> tuple[bool, bool]:
+    """Return (is_artifact_deliverable, tests_gate) for an issue/PR.
+
+    When an issue's deliverable is a downloadable artifact (IPA/APK/binary), build + artifact +
+    inspection is the delivery gate and test failures are non-blocking unless the issue explicitly
+    says tests gate (or carries a `tests-gate` label).
+    """
+    text = f"{issue_title or ''}\n{issue_body or ''}"
+    label_set = {str(l).lower() for l in (labels or [])}
+    is_artifact = bool(
+        _ARTIFACT_ISSUE_RE.search(text)
+        or _NATIVE_REPO_RE.search(repo or "")
+        or "artifact-deliverable" in label_set
+    )
+    tests_gate = bool("tests-gate" in label_set or _TESTS_GATE_RE.search(text))
+    return is_artifact, tests_gate
+
+
+def parse_blocker_kind(text: str) -> str | None:
+    """Parse optional `BLOCKER_KIND: CI_ONLY | CODE` line from checker review text."""
+    matches = _BLOCKER_KIND_RE.findall(text or "")
+    return matches[-1] if matches else None
+
+
+def is_ci_only_blocker(text: str) -> bool:
+    """True when checker review indicates no blocking code defects and CI capacity/evidence only."""
+    kind = parse_blocker_kind(text)
+    if kind == "CI_ONLY":
+        return True
+    if kind == "CODE":
+        return False
+    body = text or ""
+    return bool(_NO_CODE_DEFECTS_RE.search(body) and _CI_CAPACITY_TEXT_RE.search(body))
 
 
 @dataclass
@@ -51,6 +114,8 @@ def build_maker_prompt(
     latest_checker_review: str = "",
     conflict_notice: str = "",
     ci_notice: str = "",
+    artifact_deliverable: bool = False,
+    tests_gate: bool = False,
 ) -> str:
     role_text = load_role_prompt("maker")
     parts = [
@@ -64,6 +129,13 @@ def build_maker_prompt(
     ]
     if pr_number is not None:
         parts.append(f"- **Existing PR:** `#{pr_number}`")
+    if artifact_deliverable:
+        gate_desc = (
+            "build + artifact + inspection AND tests (issue explicitly says tests gate)"
+            if tests_gate
+            else "build + artifact + inspection (simulator/UI/unit test failures are non-blocking known limits)"
+        )
+        parts.append(f"- **Deliverable Gate:** Downloadable artifact — {gate_desc}")
     parts.append(f"- **Folder for `python -m runner secrets`:** `{get_repo_root()}` (run that command there; change nothing in it)")
     if not secrets_store.maker_env():
         parts.append("- **Cloudflare login:** none in this session. Work that needs one ends in `NEEDS-NICK`.")
@@ -88,6 +160,8 @@ def build_checker_prompt(
     pr_body: str,
     round_num: int,
     is_conflict_delta: bool = False,
+    artifact_deliverable: bool = False,
+    tests_gate: bool = False,
 ) -> str:
     role_text = load_role_prompt("checker")
     parts = [
@@ -99,9 +173,18 @@ def build_checker_prompt(
         f"- **Pull Request:** `#{pr_number}` — {pr_title}",
         f"- **Review Round:** {round_num}",
         f"- **Conflict Delta Review:** {'YES — verify mechanical conflict resolution preserved both PR criteria and default branch changes; escalate semantic conflicts with VERDICT: NEEDS-NICK.' if is_conflict_delta else 'No'}",
+    ]
+    if artifact_deliverable:
+        gate_desc = (
+            "YES — downloadable artifact, AND issue explicitly states tests gate delivery."
+            if tests_gate
+            else "YES — downloadable artifact. Build + artifact + inspection + code review is the delivery gate. Report simulator/UI/unit test failures as Known Test Limits, NOT as blockers to APPROVED."
+        )
+        parts.append(f"- **Artifact Deliverable Gate:** {gate_desc}")
+    parts.extend([
         "\n### Linked Issue Body\n\n" + (issue_body.strip() or "(empty)"),
         "\n### Pull Request Body\n\n" + (pr_body.strip() or "(empty)"),
-    ]
+    ])
     return "\n".join(parts) + "\n"
 
 

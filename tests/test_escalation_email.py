@@ -209,11 +209,10 @@ class TestDisabled(EmailCase):
     alerts = notify.AlertConfig(account_id="acct", to_email=RECIPIENT)
 
     def test_disabled_sends_nothing_and_says_so_once(self) -> None:
-        self.gh.list_needs_nick = mock.Mock()
+        self.gh.list_needs_nick = mock.Mock(return_value=[])
         self.escalate()
         self.tick()
         self.urlopen.assert_not_called()
-        self.gh.list_needs_nick.assert_not_called()
         self.assertEqual([e["message"] for e in self.events("escalation_email_config")],
                          ["Escalation email is off (not set: CLOUDFLARE_EMAIL_API_TOKEN)"])
 

@@ -30,6 +30,7 @@ def default_state() -> dict[str, Any]:
         "repo_served": {},  # repo -> dispatch sequence number, for round-robin fairness
         "last_assigned": None,
         "queue": [],
+        "needs_nick": [],  # open needs-nick items across watched repos, surfaced at top of dashboard & get_queue
         "parked": {},
         "item_history": {},
         "last_seen_quotas": {},
@@ -114,6 +115,31 @@ def apply_reassign_requests(config: RunnerConfig, state: dict[str, Any]) -> list
             if key in history:
                 history[key]["locked_assignment"] = {"maker": maker, "checker": checker}
             applied.append(key)
+    return applied
+
+
+def apply_extra_round_grants(config: RunnerConfig, state: dict[str, Any]) -> list[str]:
+    """Apply Muse/dashboard-written extra_round_grants to item_history (does not mutate config.json)."""
+    applied: list[str] = []
+    parked = state.get("parked", {})
+    history = state.setdefault("item_history", {})
+    for key, grant in (config.extra_round_grants or {}).items():
+        if not isinstance(grant, dict):
+            continue
+        extra = int(grant.get("extra_rounds") or 0)
+        granted_at = str(grant.get("granted_at") or "")
+        if extra <= 0:
+            continue
+        hist = history.setdefault(key, {})
+        prev_applied = str(hist.get("extra_rounds_applied_at") or "")
+        if granted_at and granted_at == prev_applied:
+            continue
+        hist["extra_rounds"] = int(hist.get("extra_rounds") or 0) + extra
+        hist["extra_rounds_applied_at"] = granted_at or utc_now_iso()
+        hist["last_ci_capacity_blocker"] = False
+        if key in parked and parked[key].get("kind") == "ci_blocked":
+            del parked[key]
+        applied.append(key)
     return applied
 
 

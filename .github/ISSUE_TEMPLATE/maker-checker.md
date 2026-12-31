@@ -27,6 +27,7 @@ Maker-Checker Issue Template
 
 - **Size:** `S` | `M` | `L`
 - **Lane:** `standard` (maker -> checker -> auto-merge) | `fast-lane` (maker -> tests pass -> auto-merge; mechanical/low-risk only)
+- **Deliverable:** `web / service` | `downloadable artifact (IPA/APK/binary)` (for artifact deliverables, build + artifact + inspection is the delivery gate; simulator/UI/unit test failures are reported as known limits unless this issue explicitly says tests gate)
 
 ## Acceptance Criteria
 

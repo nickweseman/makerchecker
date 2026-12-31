@@ -506,6 +506,8 @@ class TestMCPEndpoint(unittest.TestCase):
             "remove_watched_repo",
             "reassign_parked_item",
             "confirm_preexisting_item",
+            "authorize_extra_rounds",
+            "resolve_needs_nick",
             "create_task_issue",
         }
         self.assertEqual(tool_names, expected)

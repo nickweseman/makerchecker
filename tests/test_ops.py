@@ -141,7 +141,7 @@ class TestMergeGate(EngineCase):
         for attempt in (2, 3, 4):
             self.gh.runs[12]["run_attempt"] = attempt
             self.tick()
-        self.assertEqual((self.gh.merged, self.gh.reruns, self.gh.labels(A, 2)), ([], [12] * 3, {"needs-nick"}))
+        self.assertEqual((self.gh.merged, self.gh.reruns, self.gh.labels(A, 2)), ([], [12] * 3, {"ci-blocked"}))
 
     def test_cancelled_by_a_person_goes_to_nick(self) -> None:
         self.gh.runs[12] = run_json(12, conclusion="cancelled")

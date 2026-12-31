@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 DEFAULT_FROM = "makerchecker@alerts.nickweseman.com"
+DASHBOARD_NEEDS_NICK_URL = "https://makerchecker.nickweseman.com/#needs-nick"
 API_URL = "https://api.cloudflare.com/client/v4/accounts/{account_id}/email/sending/send"
 SEND_TIMEOUT_SECONDS = 15
 MAX_TITLE_CHARS = 80
@@ -95,7 +96,11 @@ def build_body(repo: str, number: int, url: str, comments: list[dict[str, Any]])
     question = comments[asked_at] if asked_at >= 0 else None
     notices = comments[asked_at + 1 :]
 
-    parts = [f"{repo}#{number} needs a decision from you.", url]
+    parts = [
+        f"{repo}#{number} needs a decision from you.",
+        f"Dashboard (Needs Nick): {DASHBOARD_NEEDS_NICK_URL}",
+        url,
+    ]
     if notices:
         parts.append(f"Why it stopped:\n{_clip(notices[-1])}")
     if question:

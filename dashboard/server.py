@@ -205,6 +205,7 @@ class DashboardApp:
         self._live_quotas: dict[str, dict[str, Any]] = {}
         # repo -> background setup progress (labels_status, clone_status, errors); only repos added since startup
         self._repo_setup: dict[str, dict[str, Any]] = {}
+        self._resolved_needs_nick: dict[str, str] = {}  # "repo#num" -> parked_at resolved locally before next poll
         self._last_gui: accounts.GuiStatus | None = None
 
     def _load_or_default_config(self) -> RunnerConfig:
@@ -254,6 +255,11 @@ class DashboardApp:
                 d.update(self._repo_setup.get(wr.repo) or {})
                 watched_out.append(d)
 
+            raw_needs_nick = [
+                n for n in (st.get("needs_nick") or [])
+                if isinstance(n, dict)
+                and self._resolved_needs_nick.get(f"{n.get('repo')}#{n.get('number')}") != str(n.get("parked_at") or "")
+            ]
             return {
                 "now": utc_now_iso(),
                 "accounts": ACCOUNT_METADATA,
@@ -275,6 +281,7 @@ class DashboardApp:
                     "maker_timeout_seconds": cfg.maker_timeout_seconds,
                     "checker_timeout_seconds": cfg.checker_timeout_seconds,
                     "reassign_requests": cfg.reassign_requests,
+                    "extra_round_grants": cfg.extra_round_grants,
                     "max_slots": cfg.max_slots,
                     "agent_pool": cfg.agent_pool,
                     "max_ci_fix_rounds": cfg.max_ci_fix_rounds,
@@ -289,6 +296,7 @@ class DashboardApp:
                 "slots": st.get("slots") or {},
                 "ci_pending": st.get("ci_pending") or {},
                 "last_assigned": st.get("last_assigned"),
+                "needs_nick": raw_needs_nick,
                 "queue": st.get("queue") or [],
                 "parked": st.get("parked") or {},
                 "quotas": quotas_merged,
@@ -467,6 +475,154 @@ class DashboardApp:
             if int(number) not in target.confirmed_preexisting:
                 target.confirmed_preexisting.append(int(number))
                 self._save_config(cfg)
+        return self.get_dashboard_payload()
+
+    def authorize_extra_rounds(
+        self,
+        repo: str,
+        number: int,
+        extra_rounds: int = 2,
+        target_label: str = "needs-checker",
+        kind: str = "pr",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Authorize extra rounds for a ci-blocked item (no blocking code defects) and re-queue it."""
+        if extra_rounds < 1 or extra_rounds > 5:
+            raise ValueError("extra_rounds must be between 1 and 5")
+        if target_label not in ("needs-checker", "needs-maker"):
+            raise ValueError("target_label must be 'needs-checker' or 'needs-maker'")
+        if kind not in ("pr", "issue"):
+            raise ValueError("kind must be 'pr' or 'issue'")
+        with self._lock:
+            cfg = self._load_or_default_config()
+            target = next((w for w in cfg.watched_repos if w.repo.lower() == repo.lower()), None)
+            if not target:
+                raise KeyError(f"Repo '{repo}' is not watched")
+            canonical_repo = target.repo
+            st = load_state(self.home)
+            parked = st.get("parked") or {}
+            # Find matching parked ci_blocked key (keyed by issue_number) if present
+            grant_key = f"{canonical_repo}#{int(number)}"
+            for pkey, pval in parked.items():
+                if not isinstance(pval, dict):
+                    continue
+                if str(pval.get("repo") or "").lower() == canonical_repo.lower() and int(number) in (
+                    int(pval.get("number") or 0),
+                    int(pval.get("pr_number") or 0),
+                    int(pval.get("issue_number") or 0),
+                ):
+                    grant_key = pkey
+                    break
+            cfg.extra_round_grants[grant_key] = {
+                "extra_rounds": int(extra_rounds),
+                "granted_at": utc_now_iso(),
+                "reason": reason.strip() or "CI capacity/evidence blocker only (no blocking code defects)",
+            }
+            self._save_config(cfg)
+
+        note = f"Authorized +{int(extra_rounds)} extra round(s) (CI capacity/evidence blocker only). Flipping to `{target_label}`."
+        if reason.strip():
+            note += f"\n\nReason: {reason.strip()}"
+        try:
+            self.gh.comment(canonical_repo, kind, int(number), note)
+        except Exception:
+            pass
+        for old_lbl in ("ci-blocked", "needs-nick"):
+            try:
+                self.gh.remove_label(canonical_repo, kind, int(number), old_lbl)
+            except Exception:
+                pass
+        self.gh.add_label(canonical_repo, kind, int(number), target_label)
+        return self.get_dashboard_payload()
+
+    def resolve_needs_nick_item(
+        self,
+        repo: str,
+        number: int,
+        action: str,
+        kind: str = "pr",
+        extra_rounds: int = 2,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """One-click action on a needs-nick item: flip to needs-maker/needs-checker, park, or close."""
+        if action not in ("needs-maker", "needs-checker", "park", "close"):
+            raise ValueError("action must be 'needs-maker', 'needs-checker', 'park', or 'close'")
+        if kind not in ("pr", "issue"):
+            raise ValueError("kind must be 'pr' or 'issue'")
+        if extra_rounds < 0 or extra_rounds > 5:
+            raise ValueError("extra_rounds must be between 0 and 5")
+
+        with self._lock:
+            cfg = self._load_or_default_config()
+            target = next((w for w in cfg.watched_repos if w.repo.lower() == repo.lower()), None)
+            if not target:
+                raise KeyError(f"Repo '{repo}' is not watched")
+            canonical_repo = target.repo
+            st = load_state(self.home)
+            nn_entry = next(
+                (
+                    n for n in (st.get("needs_nick") or [])
+                    if isinstance(n, dict)
+                    and str(n.get("repo") or "").lower() == canonical_repo.lower()
+                    and int(n.get("number") or 0) == int(number)
+                ),
+                None,
+            )
+            parked_at = str((nn_entry or {}).get("parked_at") or "")
+            if action in ("needs-maker", "needs-checker") and extra_rounds > 0:
+                grant_key = f"{canonical_repo}#{int(number)}"
+                for hkey, hval in (st.get("item_history") or {}).items():
+                    if isinstance(hval, dict) and hkey.startswith(f"{canonical_repo}#") and hval.get("pr_number") == int(number):
+                        grant_key = hkey
+                        break
+                cfg.extra_round_grants[grant_key] = {
+                    "extra_rounds": int(extra_rounds),
+                    "granted_at": utc_now_iso(),
+                    "reason": reason.strip() or f"Resolved from Needs Nick -> {action}",
+                }
+                self._save_config(cfg)
+
+        if action in ("needs-maker", "needs-checker"):
+            note = f"Dashboard / Needs Nick action: flipping to `{action}`"
+            if extra_rounds > 0:
+                note += f" (+{int(extra_rounds)} extra round(s) authorized)"
+            note += "."
+            if reason.strip():
+                note += f"\n\nNote: {reason.strip()}"
+            try:
+                self.gh.comment(canonical_repo, kind, int(number), note)
+            except Exception:
+                pass
+            for old_lbl in ("needs-nick", "ci-blocked"):
+                try:
+                    self.gh.remove_label(canonical_repo, kind, int(number), old_lbl)
+                except Exception:
+                    pass
+            self.gh.add_label(canonical_repo, kind, int(number), action)
+        elif action == "park":
+            if reason.strip():
+                try:
+                    self.gh.comment(canonical_repo, kind, int(number), f"Parked from Needs Nick: {reason.strip()}")
+                except Exception:
+                    pass
+            try:
+                self.gh.remove_label(canonical_repo, kind, int(number), "needs-nick")
+            except Exception:
+                pass
+        elif action == "close":
+            if reason.strip():
+                try:
+                    self.gh.comment(canonical_repo, kind, int(number), f"Closed from Needs Nick: {reason.strip()}")
+                except Exception:
+                    pass
+            try:
+                self.gh.remove_label(canonical_repo, kind, int(number), "needs-nick")
+            except Exception:
+                pass
+            self.gh.close_item(canonical_repo, kind, int(number))
+
+        with self._lock:
+            self._resolved_needs_nick[f"{canonical_repo}#{int(number)}"] = parked_at
         return self.get_dashboard_payload()
 
     def get_log_tail(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -795,6 +951,44 @@ def make_handler(
                     if not repo or number <= 0:
                         raise ValueError("Missing 'repo' or valid 'number'")
                     self._send_json(app.confirm_preexisting_item(repo, number))
+                elif path == "/api/parked/authorize-rounds":
+                    repo = str(body.get("repo") or "").strip()
+                    number = int(body.get("number") or 0)
+                    if not repo or number <= 0:
+                        raise ValueError("Missing 'repo' or valid 'number'")
+                    extra_rounds = int(body.get("extra_rounds") or 2)
+                    target_label = str(body.get("target_label") or "needs-checker").strip()
+                    kind = str(body.get("kind") or "pr").strip()
+                    reason = str(body.get("reason") or "")
+                    self._send_json(
+                        app.authorize_extra_rounds(
+                            repo=repo,
+                            number=number,
+                            extra_rounds=extra_rounds,
+                            target_label=target_label,
+                            kind=kind,
+                            reason=reason,
+                        )
+                    )
+                elif path == "/api/needs-nick/action":
+                    repo = str(body.get("repo") or "").strip()
+                    number = int(body.get("number") or 0)
+                    action = str(body.get("action") or "").strip()
+                    if not repo or number <= 0 or not action:
+                        raise ValueError("Missing 'repo', valid 'number', or 'action'")
+                    kind = str(body.get("kind") or "pr").strip()
+                    extra_rounds = int(body["extra_rounds"]) if body.get("extra_rounds") is not None else 2
+                    reason = str(body.get("reason") or "")
+                    self._send_json(
+                        app.resolve_needs_nick_item(
+                            repo=repo,
+                            number=number,
+                            action=action,
+                            kind=kind,
+                            extra_rounds=extra_rounds,
+                            reason=reason,
+                        )
+                    )
                 else:
                     self._send_json({"error": "Not found"}, status=404)
             except ValueError as exc:

@@ -8,7 +8,7 @@ These instructions are model-neutral. Use whatever read, search, and shell tools
 
 1. **Never write, modify, or commit implementation code or tests.** You are strictly read-only on the repository. (The runner checks `git status` after your session and will discard and flag any file edits.)
 2. **Never edit the issue spec or acceptance criteria.**
-3. **Never flip GitHub state labels** (`needs-maker`, `needs-checker`, `needs-nick`, `approved`) and **never merge the PR**. The runner owns all label flips and merges.
+3. **Never flip GitHub state labels** (`needs-maker`, `needs-checker`, `needs-nick`, `ci-blocked`, `approved`) and **never merge the PR**. The runner owns all label flips and merges.
 4. **Never trust the Maker's claims or test output at face value.** Inspect the actual diff and run the verification commands yourself.
 5. **Do not go soft across rounds.** Every criterion is binary (`PASS` or `FAIL`) based on real evidence in the current branch state.
 
@@ -27,6 +27,15 @@ These instructions are model-neutral. Use whatever read, search, and shell tools
 4. **Delta review after mechanical merge conflict**:
    - If the runner indicates this round is a delta review after a mechanical conflict resolution, verify that the conflict resolution preserved both the PR's acceptance criteria and the default branch's changes, and re-run verification.
    - If the conflict is **semantic** (default branch changed behavior the PR depends on), return `VERDICT: NEEDS-NICK` and explain both sides clearly.
+
+## Downloadable Artifact Deliverables (IPA / APK / Binary)
+
+When an issue's deliverable is a downloadable artifact (such as a native iOS `.ipa`, Android `.apk`, or compiled binary):
+
+- **Delivery gate:** Treat **build + downloadable artifact + static/artifact inspection + code diff review** as the delivery gate.
+- **Test failures are non-blocking by default:** Simulator, UI, or unit test failures, timeouts, or CI runner capacity skips are reported as **Known Test Limits / Follow-up Defects**, NOT as blockers to `VERDICT: APPROVED` — **unless** Nick's issue text explicitly says tests gate delivery (e.g., "tests gate", "simulator tests must pass").
+- If build + artifact + inspection + code review pass and only simulator/UI/unit tests failed or timed out, list those test limits clearly in a `### Known Test Limits / Follow-up Defects` section and return `VERDICT: APPROVED`.
+- **CI capacity / missing evidence only:** If you find **no blocking code defects** and must return `VERDICT: DEFECTS` solely because CI runner capacity or missing build/artifact evidence prevented verification, include `BLOCKER_KIND: CI_ONLY` on its own line immediately before `VERDICT: DEFECTS`. This allows the runner to label `ci-blocked` instead of gating Nick on `needs-nick` if the round cap is hit.
 
 ## Verdict Rules
 

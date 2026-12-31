@@ -133,7 +133,7 @@ class GitHubClient:
         )
         for pr in json.loads(pr_raw or "[]"):
             labels = [lbl["name"] for lbl in pr.get("labels", [])]
-            if "needs-nick" in labels:
+            if "needs-nick" in labels or "ci-blocked" in labels:
                 continue
             action = next((l for l in ("approved", "needs-checker", "needs-maker") if l in labels), None)
             if not action:
@@ -172,7 +172,7 @@ class GitHubClient:
         )
         for iss in json.loads(issue_raw or "[]"):
             labels = [lbl["name"] for lbl in iss.get("labels", [])]
-            if "needs-nick" in labels:
+            if "needs-nick" in labels or "ci-blocked" in labels:
                 continue
             ts = self.get_label_applied_time(repo, int(iss["number"]), "needs-maker", str(iss.get("updatedAt", "")))
             items.append(
@@ -277,6 +277,10 @@ class GitHubClient:
     def flip_label(self, repo: str, kind: str, number: int, remove_lbl: str, add_lbl: str) -> None:
         cmd = "pr" if kind == "pr" else "issue"
         self._run([cmd, "edit", str(number), "--repo", repo, "--remove-label", remove_lbl, "--add-label", add_lbl])
+
+    def close_item(self, repo: str, kind: str, number: int) -> None:
+        cmd = "pr" if kind == "pr" else "issue"
+        self._run([cmd, "close", str(number), "--repo", repo])
 
     def comment(self, repo: str, kind: str, number: int, body: str) -> None:
         cmd = "pr" if kind == "pr" else "issue"

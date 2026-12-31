@@ -16,6 +16,48 @@ _FAILED_STEP_CONCLUSIONS = {"failure", "timed_out"}
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _LOG_TS_RE = re.compile(r"^\ufeff?\d{4}-\d{2}-\d{2}T[\d:.]+Z ?")
 
+_BUILD_WORKFLOW_RE = re.compile(
+    r"^(?:ipa\s+build|apk\s+build|build[\s-]+(?:ipa|apk|artifact)|ipa[\s-]+(?:static\s+)?inspection?)$",
+    re.IGNORECASE,
+)
+_MIXED_WORKFLOW_RE = re.compile(
+    r"^(?:ios|ipa\s+build\s*&\s*verify)$",
+    re.IGNORECASE,
+)
+_TEST_NAME_RE = re.compile(
+    r"\b(?:sim(?:ulator)?|tests?|unit|ui[\s-]*test|contract|server|e2e|lint)\b",
+    re.IGNORECASE,
+)
+_BUILD_JOB_RE = re.compile(
+    r"^(?:ipa|apk|build[\s-]*(?:ipa|apk|artifact|binary)|ipa[\s-]*inspect(?:[\s-]*linux)?|report[\s-]*pr|package|archive)$",
+    re.IGNORECASE,
+)
+
+
+def classify_workflow_lane(workflow_name: str) -> str:
+    """Classify a workflow name as 'build', 'mixed', or 'test'."""
+    name = (workflow_name or "").strip()
+    if _BUILD_WORKFLOW_RE.match(name):
+        return "build"
+    if _MIXED_WORKFLOW_RE.match(name):
+        return "mixed"
+    return "test"
+
+
+def classify_job_lane(job_name: str, workflow_name: str = "") -> str:
+    """Classify a single job or check run as 'build' (artifact build/inspection) or 'test'."""
+    jname = (job_name or "").strip()
+    if _BUILD_JOB_RE.match(jname):
+        return "build"
+    if _TEST_NAME_RE.search(jname):
+        return "test"
+    wf_lane = classify_workflow_lane(workflow_name)
+    if wf_lane == "build":
+        return "build"
+    if _BUILD_WORKFLOW_RE.match(jname):
+        return "build"
+    return "test"
+
 
 @dataclass
 class JobProblem:
@@ -42,9 +84,76 @@ class RunReport:
     workflow_id: int
     outcome: str  # "pending", "green", "real", "capacity", "superseded", "other"
     problems: list[JobProblem] = field(default_factory=list)
+    lane: str = "test"  # "build", "test", or "mixed"
+    jobs: list[dict[str, Any]] = field(default_factory=list)
 
     def summary(self) -> dict[str, Any]:
-        return {"id": self.run_id, "name": self.name, "url": self.url, "attempt": self.attempt, "outcome": self.outcome}
+        out: dict[str, Any] = {
+            "id": self.run_id,
+            "name": self.name,
+            "url": self.url,
+            "attempt": self.attempt,
+            "outcome": self.outcome,
+            "lane": self.lane,
+        }
+        if self.jobs:
+            out["jobs"] = list(self.jobs)
+        return out
+
+
+def _job_outcome(job: dict[str, Any], problem: JobProblem | None) -> str:
+    if job.get("status") != "completed":
+        return "pending"
+    if problem is not None:
+        return problem.kind
+    conclusion = str(job.get("conclusion") or "")
+    return "green" if conclusion in _OK_CONCLUSIONS else "other"
+
+
+def summarize_ci_lanes(reports: list[RunReport]) -> dict[str, Any]:
+    """Summarize build-artifact status separately from test status across workflow reports."""
+    buckets: dict[str, list[dict[str, Any]]] = {"build": [], "test": []}
+    for r in reports:
+        if r.lane == "mixed" and r.jobs:
+            for j in r.jobs:
+                jlane = j.get("lane") if j.get("lane") in ("build", "test") else "test"
+                buckets[jlane].append({
+                    "id": r.run_id,
+                    "name": f"{r.name} / {j['name']}",
+                    "url": j.get("url") or r.url,
+                    "outcome": j.get("outcome") or r.outcome,
+                    "attempt": r.attempt,
+                })
+        else:
+            target = "build" if r.lane == "build" else "test"
+            buckets[target].append({
+                "id": r.run_id,
+                "name": r.name,
+                "url": r.url,
+                "outcome": r.outcome,
+                "attempt": r.attempt,
+            })
+
+    def _agg_status(items: list[dict[str, Any]]) -> str:
+        if not items:
+            return "none"
+        outcomes = {str(x.get("outcome") or "") for x in items}
+        if "real" in outcomes:
+            return "failed"
+        if "other" in outcomes:
+            return "other"
+        if "capacity" in outcomes:
+            return "capacity"
+        if "pending" in outcomes or "superseded" in outcomes:
+            return "pending"
+        if outcomes <= {"green"}:
+            return "green"
+        return "pending"
+
+    return {
+        "build": {"status": _agg_status(buckets["build"]), "runs": buckets["build"]},
+        "test": {"status": _agg_status(buckets["test"]), "runs": buckets["test"]},
+    }
 
 
 def classify_job(job: dict[str, Any], annotations: list[str]) -> JobProblem | None:
@@ -82,27 +191,75 @@ def classify_job(job: dict[str, Any], annotations: list[str]) -> JobProblem | No
 def inspect_run(gh: Any, repo: str, run: dict[str, Any]) -> RunReport:
     """Reduce a workflow run to one outcome. Run-level success decides 'required': GitHub already
     ignores continue-on-error and skipped jobs there."""
+    wf_name = str(run.get("name") or "workflow")
+    wf_lane = classify_workflow_lane(wf_name)
     report = RunReport(
         run_id=int(run["id"]),
-        name=str(run.get("name") or "workflow"),
+        name=wf_name,
         url=str(run.get("html_url") or ""),
         attempt=int(run.get("run_attempt") or 1),
         workflow_id=int(run.get("workflow_id") or 0),
         outcome="pending",
+        lane=wf_lane,
     )
     if run.get("status") != "completed":
+        if wf_lane == "mixed":
+            try:
+                raw_jobs = gh.get_run_jobs(repo, report.run_id)
+            except Exception:
+                raw_jobs = []
+            for job in raw_jobs:
+                jname = str(job.get("name") or "job")
+                problem = None
+                if job.get("status") == "completed" and str(job.get("conclusion") or "") not in _OK_CONCLUSIONS:
+                    has_failed_step = any(s.get("conclusion") in _FAILED_STEP_CONCLUSIONS for s in job.get("steps") or [])
+                    notes = [] if has_failed_step else gh.get_job_annotations(repo, int(job["id"]))
+                    problem = classify_job(job, notes)
+                report.jobs.append({
+                    "name": jname,
+                    "lane": classify_job_lane(jname, wf_name),
+                    "outcome": _job_outcome(job, problem),
+                    "url": str(job.get("html_url") or report.url),
+                })
         return report
     conclusion = str(run.get("conclusion") or "")
     if conclusion in _OK_CONCLUSIONS:
         report.outcome = "green"
+        if wf_lane == "mixed":
+            try:
+                raw_jobs = gh.get_run_jobs(repo, report.run_id)
+            except Exception:
+                raw_jobs = []
+            for job in raw_jobs:
+                jname = str(job.get("name") or "job")
+                report.jobs.append({
+                    "name": jname,
+                    "lane": classify_job_lane(jname, wf_name),
+                    "outcome": "green",
+                    "url": str(job.get("html_url") or report.url),
+                })
         return report
 
     for job in gh.get_run_jobs(repo, report.run_id):
+        jname = str(job.get("name") or "job")
+        jlane = classify_job_lane(jname, wf_name)
         if str(job.get("conclusion") or "") in _OK_CONCLUSIONS:
+            report.jobs.append({
+                "name": jname,
+                "lane": jlane,
+                "outcome": "green",
+                "url": str(job.get("html_url") or report.url),
+            })
             continue
         has_failed_step = any(s.get("conclusion") in _FAILED_STEP_CONCLUSIONS for s in job.get("steps") or [])
         notes = [] if has_failed_step else gh.get_job_annotations(repo, int(job["id"]))
         problem = classify_job(job, notes)
+        report.jobs.append({
+            "name": jname,
+            "lane": jlane,
+            "outcome": _job_outcome(job, problem),
+            "url": str(job.get("html_url") or report.url),
+        })
         if problem:
             report.problems.append(problem)
 
@@ -133,12 +290,16 @@ class GateResult:
     outcome: str  # "none", "pending", "green", "real", "capacity", "superseded", "other"
     detail: str
     reports: list[RunReport] = field(default_factory=list)  # runs that are not green
+    non_blocking_tests: str = ""  # test check summary when artifact_only=True ignores test failures
 
 
-def evaluate_checks(gh: Any, repo: str, sha: str) -> GateResult:
+def evaluate_checks(gh: Any, repo: str, sha: str, *, artifact_only: bool = False) -> GateResult:
     """Every check run on the commit must have ended in success, neutral or skipped.
 
     Jobs of a workflow run that a newer run of the same workflow and event replaced are ignored.
+    When `artifact_only=True` (downloadable artifact deliverable without test gating), only
+    build/artifact/inspection check runs gate the merge; test check runs are summarized in
+    `non_blocking_tests`.
     """
     checks = gh.list_check_runs(repo, sha)
     if not checks:
@@ -162,12 +323,26 @@ def evaluate_checks(gh: Any, repo: str, sha: str) -> GateResult:
     def names(some: list[dict[str, Any]]) -> str:
         return ", ".join(sorted({f"{c.get('name')} ({c.get('conclusion') or c.get('status')})" for c in some}))
 
+    non_blocking_tests = ""
+    if artifact_only:
+        build_checks = [c for c in checks if classify_job_lane(str(c.get("name") or "")) == "build"]
+        test_checks = [c for c in checks if classify_job_lane(str(c.get("name") or "")) != "build"]
+        if build_checks:
+            checks = build_checks
+            bad_or_waiting_tests = [
+                c for c in test_checks
+                if c.get("status") != "completed" or c.get("conclusion") not in _OK_CONCLUSIONS
+            ]
+            if bad_or_waiting_tests:
+                non_blocking_tests = names(bad_or_waiting_tests)
+
     waiting = [c for c in checks if c.get("status") != "completed"]
     if waiting:
-        return GateResult("pending", names(waiting))
+        return GateResult("pending", names(waiting), non_blocking_tests=non_blocking_tests)
     bad = [c for c in checks if c.get("conclusion") not in _OK_CONCLUSIONS]
     if not bad:
-        return GateResult("green", f"{len(checks)} check run(s) passed")
+        detail = f"{len(checks)} build/artifact check run(s) passed" if artifact_only else f"{len(checks)} check run(s) passed"
+        return GateResult("green", detail, non_blocking_tests=non_blocking_tests)
 
     reports: list[RunReport] = []
     for run_id in sorted({_actions_run_id(c) for c in bad} - {0}):
@@ -176,6 +351,12 @@ def evaluate_checks(gh: Any, repo: str, sha: str) -> GateResult:
         if report and report.outcome == "pending":
             return GateResult("pending", f"{report.name} (still finishing)")
         if report and report.outcome != "green":
+            if artifact_only and report.lane == "mixed":
+                build_problems = [p for p in report.problems if classify_job_lane(p.name, report.name) == "build"]
+                if build_problems:
+                    report.problems = build_problems
+                    kinds = {p.kind for p in build_problems}
+                    report.outcome = next(k for k in ("real", "other", "superseded", "capacity") if k in kinds)
             reports.append(report)
             continue
         # The run passes only because this job is continue-on-error. The gate still wants every check to pass

@@ -28,6 +28,7 @@ from .config import (
 )
 from .github_ops import GitHubClient, QueueItem
 from .state import (
+    apply_extra_round_grants,
     apply_reassign_requests,
     choose_next_assignment,
     item_key,
@@ -40,6 +41,7 @@ from .state import (
 _CLOSES_RE = re.compile(r"\bcloses\s+#(\d+)\b", re.IGNORECASE)
 _BRANCH_ISSUE_RE = re.compile(r"^mc/issue-(\d+)$")
 MAX_DEFECT_ROUNDS = 3
+MAX_AUTO_CI_ROUND_GRANTS = 2
 WAKE_SETTLE_SECONDS = 15  # after a session ends, let GitHub's label listings catch up before polling
 REQUEST_CHECK_SECONDS = 5  # how often an idle runner looks for a dashboard quota-refresh request
 NO_RUNS_GRACE_SECONDS = 15 * 60
@@ -81,6 +83,54 @@ def latest_review_comment(comments: list[dict[str, Any]]) -> str:
     """The checker's last verdict comment; runner notices and maker replies may come after it."""
     bodies = [str(c.get("body") or "") for c in comments]
     return next((b for b in reversed(bodies) if adapters.parse_verdict(b)), bodies[-1] if bodies else "")
+
+
+def classify_needs_nick_reason(text: str) -> str:
+    """Bucket a needs-nick explanation into round cap / deadlock / deploy / scope / money / needs decision."""
+    low = (text or "").lower()
+    if any(k in low for k in ("round cap", "defect cap", "defect rounds", "times in a row")):
+        return "round cap"
+    if any(k in low for k in ("spending", "spend money", "billing", "paid ", "cost", "budget", "$")):
+        return "money"
+    if any(k in low for k in ("deploy", "secret", "cloudflare", "wrangler", "login", "live check", "token")):
+        return "deploy"
+    if any(k in low for k in ("scope", "spec ambiguity", "owner decision", "criterion", "charter", "tradeoff")):
+        return "scope"
+    if any(k in low for k in ("interrupted twice", "unparseable", "semantic", "merge conflict", "workspace guard", "deadlock", "no open pr")):
+        return "deadlock"
+    return "needs decision"
+
+
+def summarize_needs_nick_comments(comments: list[dict[str, Any]]) -> tuple[str, str, str]:
+    """Return (reason_category, reason_line, verdict_summary) from issue/PR comments."""
+    bodies = [str(c.get("body") or "").strip() for c in comments if str(c.get("body") or "").strip()]
+    runner_notices = [b for b in bodies if b.startswith("Runner")]
+    review_bodies = [b for b in bodies if adapters.parse_verdict(b)]
+
+    reason_source = runner_notices[-1] if runner_notices else (bodies[-1] if bodies else "")
+    reason_line = ""
+    for line in reason_source.splitlines():
+        s = line.strip().lstrip("#").strip()
+        if s:
+            reason_line = s[:240]
+            break
+
+    verdict_summary = ""
+    if review_bodies:
+        rev = review_bodies[-1]
+        verdict = adapters.parse_verdict(rev) or ""
+        first_prose = ""
+        for line in rev.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or s.startswith("|") or s.startswith("```") or s.startswith("VERDICT:"):
+                continue
+            first_prose = s[:220]
+            break
+        verdict_summary = f"VERDICT: {verdict}" + (f" — {first_prose}" if first_prose else "")
+
+    combined = "\n".join(x for x in (reason_source, verdict_summary) if x)
+    category = classify_needs_nick_reason(combined)
+    return category, reason_line or "Labeled needs-nick (open GitHub link for details)", verdict_summary
 
 
 def issue_of(item: QueueItem) -> int:
@@ -152,6 +202,26 @@ class RunnerEngine:
     def _history(self, state: dict[str, Any], hist_key: str) -> dict[str, Any]:
         with self._lock:
             return state.setdefault("item_history", {}).setdefault(hist_key, {})
+
+    @staticmethod
+    def _effective_defect_cap(hist: dict[str, Any]) -> int:
+        return MAX_DEFECT_ROUNDS + max(0, int(hist.get("extra_rounds") or 0))
+
+    def _resolve_artifact_mode(
+        self,
+        hist: dict[str, Any],
+        repo: str,
+        title: str = "",
+        body: str = "",
+        labels: list[str] | None = None,
+    ) -> tuple[bool, bool]:
+        if title or body or labels is not None:
+            is_artifact, tests_gate = adapters.detect_artifact_deliverable(title, body, repo, labels)
+            self._set(hist, artifact_deliverable=is_artifact, tests_gate=tests_gate)
+            return is_artifact, tests_gate
+        if "artifact_deliverable" in hist:
+            return bool(hist.get("artifact_deliverable")), bool(hist.get("tests_gate"))
+        return adapters.detect_artifact_deliverable("", "", repo)
 
     def _refresh_status(self, state: dict[str, Any]) -> None:
         with self._lock:
@@ -328,9 +398,19 @@ class RunnerEngine:
                 item_key(e["repo"], int(e.get("issue_number") or e.get("pr_number") or 0))
                 for e in (state.get("slots") or {}).values()
             }
-            ci_keys = set(state.get("ci_pending") or {})
-            state["queue"] = [
-                {
+            ci_pending = state.get("ci_pending") or {}
+            ci_keys = set(ci_pending)
+            history = state.get("item_history") or {}
+            queue_out: list[dict[str, Any]] = []
+            for _, it in entries:
+                hkey = item_key(it.repo, issue_of(it))
+                if hkey in in_slots:
+                    continue
+                if hkey in ci_keys and it.action_label != "needs-checker":
+                    continue
+                w = ci_pending.get(hkey) or {}
+                h = history.get(hkey) or {}
+                queue_out.append({
                     "repo": it.repo,
                     "kind": it.kind,
                     "number": it.number,
@@ -339,11 +419,32 @@ class RunnerEngine:
                     "labeled_at": it.labeled_at,
                     "fast_lane": "fast-lane" in it.labels,
                     "waiting_reason": reasons.get(item_key(it.repo, it.number), ""),
-                }
-                for _, it in entries
-                if item_key(it.repo, issue_of(it)) not in in_slots
-                and (item_key(it.repo, issue_of(it)) not in ci_keys or it.action_label == "needs-checker")
-            ]
+                    "artifact_deliverable": bool(w.get("artifact_deliverable") or h.get("artifact_deliverable")),
+                    "build_status": w.get("build_status") or h.get("build_status") or "none",
+                    "test_status": w.get("test_status") or h.get("test_status") or "none",
+                })
+            for pkey, pval in (state.get("parked") or {}).items():
+                if not isinstance(pval, dict) or pval.get("kind") != "ci_blocked":
+                    continue
+                prepo = str(pval.get("repo") or "")
+                pnum = int(pval.get("pr_number") or pval.get("number") or pval.get("issue_number") or 0)
+                if not prepo or not pnum:
+                    continue
+                h = history.get(pkey) or {}
+                queue_out.append({
+                    "repo": prepo,
+                    "kind": "pr" if pval.get("pr_number") else "issue",
+                    "number": pnum,
+                    "title": str(pval.get("title") or f"CI-blocked item #{pnum}"),
+                    "action_label": "ci-blocked",
+                    "labeled_at": str(pval.get("parked_at") or ""),
+                    "fast_lane": False,
+                    "waiting_reason": str(pval.get("reason") or "Blocked on CI capacity/evidence only"),
+                    "artifact_deliverable": bool(h.get("artifact_deliverable")),
+                    "build_status": h.get("build_status") or "none",
+                    "test_status": h.get("test_status") or "none",
+                })
+            state["queue"] = queue_out
             self._persist(state)
 
     # --- quota ---
@@ -815,8 +916,10 @@ class RunnerEngine:
                 self._persist(state)
                 return False, ""
             watch = state.get("ci_pending", {}).get(hist_key)
+            artifact_only = bool(hist.get("artifact_deliverable") and not hist.get("tests_gate"))
             if watch and watch.get("status") != "green":
-                return False, "Waiting for CI before merging (CI watch active)"
+                if not (artifact_only and watch.get("build_status") == "green"):
+                    return False, "Waiting for CI before merging (CI watch active)"
             blocked = self._ci_gate(state, item, hist_key, linked_issue or item.number, head)
             if blocked is not None:
                 return False, blocked
@@ -870,23 +973,27 @@ class RunnerEngine:
         gate = hist.get("merge_gate") or {}
         if gate.get("head") != head:
             gate = {"head": head, "since": utc_now_iso(), "decision": ""}
-        result = ci.evaluate_checks(self.gh, item.repo, head)
+        is_artifact, tests_gate = self._resolve_artifact_mode(hist, item.repo)
+        artifact_only = bool(is_artifact and not tests_gate)
+        result = ci.evaluate_checks(self.gh, item.repo, head, artifact_only=artifact_only)
         young = _age_seconds(gate["since"]) < NO_RUNS_GRACE_SECONDS
         if result.outcome == "none" and young and self.gh.has_active_workflows(item.repo):
             result = ci.GateResult("pending", "this repo has CI, but no check has appeared on the commit yet")
 
         decision = f"{result.outcome}: {result.detail}"
+        if result.non_blocking_tests:
+            decision += f" (non-blocking test limits: {result.non_blocking_tests})"
         changed = gate["decision"] != decision
         gate["decision"] = decision
         self._set(hist, merge_gate=gate)
         if changed:
             verb = "allowed" if result.outcome in ("green", "none") else "blocked"
             self._log(state, "merge_gate", f"{item.repo}#{item.number} @ {head[:7]}: merge {verb}; {decision}",
-                      outcome=result.outcome, head=head)
+                      outcome=result.outcome, head=head, artifact_only=artifact_only)
         if result.outcome in ("green", "none"):
             return None
         if result.outcome == "pending":
-            return f"Waiting for CI before merging: {result.detail}"
+            return f"Waiting for {'build/artifact ' if artifact_only else ''}CI before merging: {result.detail}"
 
         # Same shape as a CI watch, so the capacity re-run and escalation code is shared
         with self._lock:
@@ -910,12 +1017,13 @@ class RunnerEngine:
             return ""
 
         rounds = int(hist.get("verdicts_count", 0)) + 1
+        cap = self._effective_defect_cap(hist)
         self._set(hist, verdicts_count=rounds, approved_sha=None)
         self._end_watch(state, hist_key)
-        if rounds >= MAX_DEFECT_ROUNDS:
+        if rounds >= cap:
             self._escalate_ci(
                 state, hist_key, watch,
-                f"this PR is approved, but CI failed on its last commit and the {MAX_DEFECT_ROUNDS}-round defect cap is "
+                f"this PR is approved, but CI failed on its last commit and the {cap}-round defect cap is "
                 f"reached. Not merged.\n\n{details}",
             )
             return ""
@@ -927,11 +1035,11 @@ class RunnerEngine:
         self.gh.comment(
             item.repo, "pr", item.number,
             f"Runner merge gate: approved, but CI failed on `{head[:7]}`, so this was not merged. Sending back to the "
-            f"maker (defect round {rounds}/{MAX_DEFECT_ROUNDS}).\n\n{details}",
+            f"maker (defect round {rounds}/{cap}).\n\n{details}",
         )
         self.gh.flip_label(item.repo, "pr", item.number, "approved", "needs-maker")
         self._log(state, "merge_gate_requeue", f"{hist_key}: CI failed after approval; back to the maker "
-                  f"({rounds}/{MAX_DEFECT_ROUNDS})")
+                  f"({rounds}/{cap})")
         return ""
 
     # --- maker ---
@@ -998,6 +1106,9 @@ class RunnerEngine:
             self._log(state, "worktree_preserved", f"Moved unsaved work of {hist_key} aside to {preserved}")
 
         issue_data = self.gh.get_issue(item.repo, issue_number) if is_pr else {"title": item.title, "body": item.body}
+        issue_title = str(issue_data.get("title", item.title))
+        issue_body = str(issue_data.get("body", item.body))
+        is_artifact, tests_gate = self._resolve_artifact_mode(hist, item.repo, issue_title, issue_body, item.labels)
         conflict_notice = ""
         if is_pr and hist.get("is_conflict_delta"):
             conflict_notice = (
@@ -1009,13 +1120,15 @@ class RunnerEngine:
             repo=item.repo,
             default_branch=default_branch,
             issue_number=issue_number,
-            issue_title=str(issue_data.get("title", item.title)),
-            issue_body=str(issue_data.get("body", item.body)),
+            issue_title=issue_title,
+            issue_body=issue_body,
             round_num=entry["round"],
             pr_number=entry["pr_number"],
             latest_checker_review=latest_review_comment(pr_data.get("comments") or []) if is_pr else "",
             conflict_notice=conflict_notice,
             ci_notice=str(hist.get("ci_feedback") or ""),
+            artifact_deliverable=is_artifact,
+            tests_gate=tests_gate,
         )
         self._log(state, "maker_start", f"Launching maker {maker} on {item.repo}#{item.number}",
                   round=entry["round"], slot=entry["slot"])
@@ -1067,6 +1180,11 @@ class RunnerEngine:
                     "round": entry["round"],
                     "fast_lane": fast_lane,
                     "parallel_checker": parallel_checker,
+                    "artifact_deliverable": bool(hist.get("artifact_deliverable")),
+                    "tests_gate": bool(hist.get("tests_gate")),
+                    "build_status": "pending",
+                    "test_status": "pending",
+                    "ci_lanes": {},
                     "label": "needs-checker" if parallel_checker else "needs-maker",
                     "locked_assignment": entry["locked_assignment"],
                     "reported_run_ids": run_ids,
@@ -1301,11 +1419,57 @@ class RunnerEngine:
                     return False
                 return self._escalate_ci(state, key, watch, f"Actions run {run_id} no longer exists.")
             reports.append(ci.inspect_run(self.gh, repo, run))
-        self._set(watch, runs=[r.summary() for r in reports])
+        lanes = ci.summarize_ci_lanes(reports)
+        hist = self._history(state, key)
+        self._set(
+            watch,
+            runs=[r.summary() for r in reports],
+            ci_lanes=lanes,
+            build_status=lanes["build"]["status"],
+            test_status=lanes["test"]["status"],
+        )
+        self._set(
+            hist,
+            ci_lanes=lanes,
+            build_status=lanes["build"]["status"],
+            test_status=lanes["test"]["status"],
+        )
         self._persist(state)
         if read_only:
             return False
-        by_outcome = {o: [r for r in reports if r.outcome == o] for o in ("real", "other", "superseded", "capacity", "pending")}
+
+        is_artifact = bool(watch.get("artifact_deliverable") or hist.get("artifact_deliverable"))
+        tests_gate = bool(watch.get("tests_gate") or hist.get("tests_gate"))
+        artifact_only = is_artifact and not tests_gate and lanes["build"]["status"] != "none"
+
+        # In artifact-only mode, build-artifact runs/jobs gate delivery; test runs/jobs are non-blocking.
+        if artifact_only:
+            gating_reports: list[ci.RunReport] = []
+            for r in reports:
+                if r.lane == "build":
+                    gating_reports.append(r)
+                elif r.lane == "mixed":
+                    build_jobs = [j for j in r.jobs if j.get("lane") == "build"]
+                    if not build_jobs:
+                        continue
+                    build_problems = [p for p in r.problems if ci.classify_job_lane(p.name, r.name) == "build"]
+                    job_outcomes = {str(j.get("outcome") or "") for j in build_jobs}
+                    if build_problems:
+                        kinds = {p.kind for p in build_problems}
+                        out = next(k for k in ("real", "other", "superseded", "capacity") if k in kinds)
+                    elif "pending" in job_outcomes:
+                        out = "pending"
+                    elif job_outcomes <= {"green"}:
+                        out = "green"
+                    else:
+                        out = r.outcome
+                    gating_reports.append(
+                        ci.RunReport(r.run_id, r.name, r.url, r.attempt, r.workflow_id, out, build_problems, "build", build_jobs)
+                    )
+        else:
+            gating_reports = reports
+
+        by_outcome = {o: [r for r in gating_reports if r.outcome == o] for o in ("real", "other", "superseded", "capacity", "pending")}
 
         if by_outcome["real"]:
             return self._requeue_after_ci_failure(config, state, key, watch, by_outcome["real"])
@@ -1342,7 +1506,10 @@ class RunnerEngine:
                 return True
         if by_outcome["capacity"] or by_outcome["pending"]:
             return False
-        return self._ci_green(state, key, watch, reports)
+        test_note = ""
+        if artifact_only and lanes["test"]["status"] not in ("green", "none"):
+            test_note = f" (non-blocking test status: {lanes['test']['status']})"
+        return self._ci_green(state, key, watch, gating_reports, test_note=test_note)
 
     def _rerun_for_capacity(self, state: dict[str, Any], key: str, watch: dict[str, Any], report: ci.RunReport) -> bool:
         """Re-run only the jobs GitHub never started, up to the cap. True if escalated instead."""
@@ -1353,11 +1520,12 @@ class RunnerEngine:
         jobs = ", ".join(p.name for p in report.problems)
         if tries["count"] >= ci.MAX_CAPACITY_RERUNS:
             evidence = "\n".join(f"- {line}" for line in tries["evidence"])
-            return self._escalate_ci(
+            return self._mark_ci_blocked(
                 state, key, watch,
                 f"GitHub could not supply a machine for [{report.name}]({report.url}) after "
-                f"{ci.MAX_CAPACITY_RERUNS} automatic re-runs. This is not a code failure.\n\n{evidence}\n"
-                f"- attempt {report.attempt}: {jobs}: {report.problems[0].detail}",
+                f"{ci.MAX_CAPACITY_RERUNS} automatic re-runs. This is a CI capacity blocker, not a code failure. "
+                "Muse may authorize extra rounds / re-run without gating Nick.\n\n"
+                f"{evidence}\n- attempt {report.attempt}: {jobs}: {report.problems[0].detail}",
             )
         self.gh.rerun_failed_jobs(watch["repo"], report.run_id)
         with self._lock:
@@ -1380,21 +1548,22 @@ class RunnerEngine:
             self._set(hist, approved_sha=None)
             if cur_label == "approved":
                 rounds = int(hist.get("verdicts_count", 0)) + 1
+                cap = self._effective_defect_cap(hist)
                 self._set(hist, verdicts_count=rounds)
-                if rounds >= MAX_DEFECT_ROUNDS:
+                if rounds >= cap:
                     return self._escalate_ci(
                         state,
                         key,
                         watch,
                         f"this PR was approved, but CI failed on `{watch['head_sha'][:7]}` and the "
-                        f"{MAX_DEFECT_ROUNDS}-round defect cap is reached. Not merged.\n\n{details}",
+                        f"{cap}-round defect cap is reached. Not merged.\n\n{details}",
                     )
                 self.gh.comment(
                     watch["repo"],
                     "pr",
                     watch["number"],
                     f"Runner: approved, but CI failed on `{watch['head_sha'][:7]}`; sending back to the maker "
-                    f"(defect round {rounds}/{MAX_DEFECT_ROUNDS}).\n\n{details}",
+                    f"(defect round {rounds}/{cap}).\n\n{details}",
                 )
                 self.gh.flip_label(watch["repo"], "pr", watch["number"], "approved", "needs-maker")
                 with self._lock:
@@ -1407,7 +1576,7 @@ class RunnerEngine:
                     self._log(
                         state,
                         "ci_failed",
-                        f"{key}: CI failed after approval ({rounds}/{MAX_DEFECT_ROUNDS}); re-queued for the maker",
+                        f"{key}: CI failed after approval ({rounds}/{cap}); re-queued for the maker",
                     )
                 return True
             failures = int(hist.get("ci_failures", 0)) + 1
@@ -1452,6 +1621,27 @@ class RunnerEngine:
         pr = self.gh.find_open_pr_for_branch(watch["repo"], watch["branch"])
         return ("pr", int(pr["number"])) if pr else (watch["kind"], watch["number"])
 
+    def _mark_ci_blocked(self, state: dict[str, Any], key: str, watch: dict[str, Any], why: str) -> bool:
+        """Park an item with `ci-blocked` instead of `needs-nick` when blocked only on CI capacity/evidence."""
+        self.gh.comment(watch["repo"], watch["kind"], watch["number"], f"Runner (`ci-blocked`): {why}")
+        self.gh.flip_label(watch["repo"], watch["kind"], watch["number"], watch.get("label", "needs-maker"), "ci-blocked")
+        hist = self._history(state, key)
+        self._set(hist, ci_failures=0, last_ci_capacity_blocker=True)
+        with self._lock:
+            state.setdefault("parked", {})[key] = {
+                "repo": watch["repo"],
+                "kind": "ci_blocked",
+                "number": watch["number"],
+                "pr_number": watch["number"] if watch["kind"] == "pr" else watch.get("pr_number"),
+                "issue_number": watch.get("issue_number"),
+                "reason": why.splitlines()[0],
+                "reset_time": None,
+                "parked_at": utc_now_iso(),
+            }
+        self._end_watch(state, key)
+        self._log(state, "ci_blocked", f"{key} -> ci-blocked: {why.splitlines()[0]}")
+        return True
+
     def _escalate_ci(self, state: dict[str, Any], key: str, watch: dict[str, Any], why: str) -> bool:
         self.gh.comment(watch["repo"], watch["kind"], watch["number"], f"Runner escalation (CI): {why}")
         self.gh.flip_label(watch["repo"], watch["kind"], watch["number"], watch.get("label", "needs-maker"), "needs-nick")
@@ -1462,13 +1652,18 @@ class RunnerEngine:
         self._log(state, "worktree_preserved", f"{key} -> needs-nick; worktree kept at {cwd}")
         return True
 
-    def _ci_green(self, state: dict[str, Any], key: str, watch: dict[str, Any], reports: list[ci.RunReport]) -> bool:
+    def _ci_green(
+        self, state: dict[str, Any], key: str, watch: dict[str, Any], reports: list[ci.RunReport], *, test_note: str = ""
+    ) -> bool:
         hist = self._history(state, key)
         if watch.get("parallel_checker"):
-            self._set(hist, ci_failures=0, ci_no_pr=False)
+            self._set(hist, ci_failures=0, ci_no_pr=False, last_ci_capacity_blocker=False)
             links = ", ".join(f"[{r.name}]({r.url})" for r in reports)
-            self._log(state, "ci_green", f"{key}: all watched CI runs passed on {watch['head_sha'][:7]}")
-            self.gh.comment(watch["repo"], "pr", watch["number"], f"Runner: CI is green on `{watch['head_sha'][:7]}`: {links}")
+            self._log(state, "ci_green", f"{key}: watched CI gate passed on {watch['head_sha'][:7]}{test_note}")
+            self.gh.comment(
+                watch["repo"], "pr", watch["number"],
+                f"Runner: CI is green on `{watch['head_sha'][:7]}`: {links}{test_note}",
+            )
             self._end_watch(state, key)
             return False  # label unchanged: let _dispatch start checker or merge immediately
         kind, number = self._pr_or_item(watch)
@@ -1574,23 +1769,29 @@ class RunnerEngine:
         head_branch = str(pr_data.get("headRefName") or item.head_branch)
         reviewed_sha = str(pr_data.get("headRefOid") or "")
         self._set(entry, branch=head_branch, head_sha=reviewed_sha)
+        self._set(hist, pr_number=item.number)
         linked_issue = extract_linked_issue(str(pr_data.get("body") or item.body), head_branch)
         cwd = git_ops.prepare_checker_checkout(item.repo, head_branch, entry["issue_number"], home=self.home)
         issue_data = self.gh.get_issue(item.repo, linked_issue) if linked_issue else {
             "title": str(pr_data.get("title", item.title)),
             "body": "(no linked issue found)",
         }
+        issue_title = str(issue_data.get("title", ""))
+        issue_body = str(issue_data.get("body", ""))
+        is_artifact, tests_gate = self._resolve_artifact_mode(hist, item.repo, issue_title, issue_body, item.labels)
         prompt = adapters.build_checker_prompt(
             repo=item.repo,
             default_branch=default_branch,
             issue_number=linked_issue or item.number,
-            issue_title=str(issue_data.get("title", "")),
-            issue_body=str(issue_data.get("body", "")),
+            issue_title=issue_title,
+            issue_body=issue_body,
             pr_number=item.number,
             pr_title=str(pr_data.get("title", item.title)),
             pr_body=str(pr_data.get("body", item.body)),
             round_num=entry["round"],
             is_conflict_delta=bool(hist.get("is_conflict_delta")),
+            artifact_deliverable=is_artifact,
+            tests_gate=tests_gate,
         )
         self._log(state, "checker_start", f"Launching checker {checker} on {item.repo}#{item.number}",
                   round=entry["round"], slot=entry["slot"])
@@ -1616,7 +1817,8 @@ class RunnerEngine:
                 "All changes were discarded:\n" + "\n".join(f"- `{f}`" for f in dirty_files),
             )
 
-        verdict = adapters.parse_verdict(result.response_text)
+        review_text = result.response_text
+        verdict = adapters.parse_verdict(review_text)
         refreshed = self.gh.get_pr(item.repo, item.number)
         if verdict is None:
             # Fallback: check PR comments added during this round (ignoring runner notices)
@@ -1627,6 +1829,7 @@ class RunnerEngine:
                     continue
                 verdict = adapters.parse_verdict(body)
                 if verdict is not None:
+                    review_text = body
                     break
 
         current_sha = str(refreshed.get("headRefOid") or "")
@@ -1693,28 +1896,164 @@ class RunnerEngine:
             self._log(state, "verdict_needs_nick", f"PR {item.repo}#{item.number} -> needs-nick")
             return
 
-        # VERDICT: DEFECTS — enforce 3-round cap
+        # VERDICT: DEFECTS — enforce round cap (unless CI capacity/evidence only -> auto-authorize / ci-blocked)
         self._set(hist, approved_sha=None)
         self._end_watch(state, hist_key)
         verdicts_count = int(hist.get("verdicts_count", 0)) + 1
+        cap = self._effective_defect_cap(hist)
         self._set(hist, verdicts_count=verdicts_count)
-        if verdicts_count >= MAX_DEFECT_ROUNDS:
+        if verdicts_count >= cap:
+            ci_only = adapters.is_ci_only_blocker(review_text) or bool(hist.get("last_ci_capacity_blocker"))
+            if ci_only:
+                auto_grants = int(hist.get("auto_ci_grants") or 0)
+                if auto_grants < MAX_AUTO_CI_ROUND_GRANTS:
+                    new_extra = int(hist.get("extra_rounds") or 0) + 1
+                    new_cap = MAX_DEFECT_ROUNDS + new_extra
+                    self._set(hist, extra_rounds=new_extra, auto_ci_grants=auto_grants + 1)
+                    self.gh.comment(
+                        item.repo,
+                        "pr",
+                        item.number,
+                        f"Runner guardrail: reached round {verdicts_count}/{cap} with no blocking code defects "
+                        f"(CI capacity/evidence blocker only). Auto-authorizing +1 extra round (new cap {new_cap}) "
+                        "without gating Nick; flipping to `needs-maker`.",
+                    )
+                    self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-maker")
+                    self._log(
+                        state,
+                        "round_cap_auto_extended",
+                        f"PR {item.repo}#{item.number} hit {cap} rounds (CI capacity/evidence only); "
+                        f"auto-authorized +1 extra round (new cap {new_cap}) -> needs-maker",
+                    )
+                    return
+                reason = (
+                    f"Reached the {cap}-round cap with no blocking code defects (CI capacity/evidence blocker only). "
+                    "Labeled `ci-blocked` instead of `needs-nick`; Muse may authorize extra rounds."
+                )
+                self.gh.comment(item.repo, "pr", item.number, f"Runner guardrail (`ci-blocked`): {reason}")
+                self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "ci-blocked")
+                with self._lock:
+                    state.setdefault("parked", {})[hist_key] = {
+                        "repo": item.repo,
+                        "kind": "ci_blocked",
+                        "number": item.number,
+                        "pr_number": item.number,
+                        "issue_number": entry["issue_number"],
+                        "reason": reason,
+                        "reset_time": None,
+                        "parked_at": utc_now_iso(),
+                    }
+                    self._persist(state)
+                self._log(
+                    state,
+                    "round_cap_ci_blocked",
+                    f"PR {item.repo}#{item.number} hit {cap} rounds (CI capacity/evidence only) -> ci-blocked",
+                )
+                return
             self.gh.comment(
                 item.repo,
                 "pr",
                 item.number,
-                f"Runner guardrail: reached the {MAX_DEFECT_ROUNDS}-round defect cap. Escalating to `needs-nick`.",
+                f"Runner guardrail: reached the {cap}-round defect cap. Escalating to `needs-nick`.",
             )
             self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-nick")
-            self._log(state, "round_cap_reached", f"PR {item.repo}#{item.number} hit {MAX_DEFECT_ROUNDS} defect rounds -> needs-nick")
+            self._log(state, "round_cap_reached", f"PR {item.repo}#{item.number} hit {cap} defect rounds -> needs-nick")
             return
 
         self.gh.flip_label(item.repo, "pr", item.number, "needs-checker", "needs-maker")
-        self._log(state, "verdict_defects", f"PR {item.repo}#{item.number} defects (round {verdicts_count}/{MAX_DEFECT_ROUNDS}) -> needs-maker")
+        self._log(state, "verdict_defects", f"PR {item.repo}#{item.number} defects (round {verdicts_count}/{cap}) -> needs-maker")
 
-    # --- escalation emails ---
+    # --- needs-nick visibility & escalation emails ---
 
-    def _send_escalation_emails(self, config: RunnerConfig, state: dict[str, Any], polled: set[str]) -> None:
+    def _poll_needs_nick(
+        self, config: RunnerConfig, state: dict[str, Any], polled: set[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Collect all open `needs-nick` items across watched repos for dashboard, get_queue, and emails."""
+        by_repo: dict[str, list[dict[str, Any]]] = {}
+        existing = {
+            item_key(str(e.get("repo") or ""), int(e.get("number") or 0)): e
+            for e in (state.get("needs_nick") or [])
+            if isinstance(e, dict)
+        }
+        history = state.get("item_history") or {}
+        collected: list[dict[str, Any]] = []
+
+        for wr in config.watched_repos:
+            if wr.repo not in polled:
+                # Preserve last known entries for repos that failed to answer this poll
+                for entry in existing.values():
+                    if entry.get("repo") == wr.repo:
+                        collected.append(entry)
+                continue
+            try:
+                items = self.gh.list_needs_nick(wr.repo)
+            except Exception as exc:
+                self._log(state, "error", f"Could not list needs-nick items in {wr.repo} (will retry): {exc}")
+                for entry in existing.values():
+                    if entry.get("repo") == wr.repo:
+                        collected.append(entry)
+                continue
+            if not isinstance(items, list):
+                continue
+            by_repo[wr.repo] = items
+            for item in items:
+                num = int(item["number"])
+                key = item_key(wr.repo, num)
+                prev = existing.get(key) or {}
+                try:
+                    labeled_at = self.gh.last_labeled_at(wr.repo, num, "needs-nick") or ""
+                except Exception:
+                    labeled_at = str(prev.get("parked_at") or "")
+                parked_at = labeled_at or str(prev.get("parked_at") or utc_now_iso())
+
+                # Reuse comment summary if this exact needs-nick labeling was already summarized
+                if prev and prev.get("parked_at") == parked_at and prev.get("reason"):
+                    reason_cat = str(prev.get("reason_category") or "needs decision")
+                    reason_line = str(prev.get("reason") or "")
+                    verdict_summary = str(prev.get("verdict_summary") or "")
+                else:
+                    try:
+                        comments = self.gh.get_comments(wr.repo, item["kind"], num)
+                        reason_cat, reason_line, verdict_summary = summarize_needs_nick_comments(comments)
+                    except Exception:
+                        reason_cat = str(prev.get("reason_category") or "needs decision")
+                        reason_line = str(prev.get("reason") or "Labeled needs-nick")
+                        verdict_summary = str(prev.get("verdict_summary") or "")
+
+                # Match item_history by repo#number or linked issue if recorded
+                hist = history.get(key) or {}
+                if not hist:
+                    for hkey, hval in history.items():
+                        if isinstance(hval, dict) and hkey.startswith(f"{wr.repo}#"):
+                            if hval.get("pr_number") == num:
+                                hist = hval
+                                break
+                rounds_used = int(hist.get("verdicts_count") or 0)
+                collected.append({
+                    "repo": wr.repo,
+                    "kind": item["kind"],
+                    "number": num,
+                    "title": str(item.get("title") or ""),
+                    "url": str(item.get("url") or f"https://github.com/{wr.repo}/{'pull' if item['kind'] == 'pr' else 'issues'}/{num}"),
+                    "reason_category": reason_cat,
+                    "reason": reason_line,
+                    "rounds_used": rounds_used,
+                    "parked_at": parked_at,
+                    "verdict_summary": verdict_summary,
+                })
+
+        collected.sort(key=lambda e: (e.get("parked_at") or "", e.get("repo") or "", int(e.get("number") or 0)))
+        with self._lock:
+            state["needs_nick"] = collected
+        return by_repo
+
+    def _send_escalation_emails(
+        self,
+        config: RunnerConfig,
+        state: dict[str, Any],
+        polled: set[str],
+        needs_nick_by_repo: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> None:
         """Email Nick once for each time `needs-nick` was put on an open item, whoever put it there.
 
         The label's applied time identifies the escalation, so its record in state.json stops repeats
@@ -1735,11 +2074,14 @@ class RunnerEngine:
         for wr in config.watched_repos:
             if wr.repo not in polled:
                 continue
-            try:
-                items = self.gh.list_needs_nick(wr.repo)
-            except Exception as exc:
-                self._log(state, "error", f"Could not list needs-nick items in {wr.repo} (will retry): {exc}")
-                continue
+            if needs_nick_by_repo is not None and wr.repo in needs_nick_by_repo:
+                items = needs_nick_by_repo[wr.repo]
+            else:
+                try:
+                    items = self.gh.list_needs_nick(wr.repo)
+                except Exception as exc:
+                    self._log(state, "error", f"Could not list needs-nick items in {wr.repo} (will retry): {exc}")
+                    continue
             for item in items:
                 key = item_key(wr.repo, item["number"])
                 try:
@@ -1879,16 +2221,21 @@ class RunnerEngine:
         self._recover_slots(config, state)
         with self._lock:
             applied = apply_reassign_requests(config, state)
+            grants_applied = apply_extra_round_grants(config, state)
         if applied:
             self._log(state, "reassign_applied", f"Applied dashboard reassignment to: {applied}")
+        if grants_applied:
+            self._log(state, "extra_rounds_applied", f"Applied extra round grants to: {grants_applied}")
         self._restore_login(state)
         self.refresh_quotas_if_due(config, state)
 
         entries, polled = self._poll_repos(config, state)
-        with self._lock:  # forget quota/GUI waits of items that are no longer labeled
+        with self._lock:  # forget quota/GUI waits of items that are no longer labeled, and ci_blocked items re-queued
             waiting = {item_key(it.repo, issue_of(it)) for _, it in entries}
             for key, p in list(state["parked"].items()):
                 if p.get("kind") in ("quota", "gui") and p.get("repo") in polled and key not in waiting:
+                    del state["parked"][key]
+                elif p.get("kind") == "ci_blocked" and key in waiting:
                     del state["parked"][key]
         settled = self._poll_ci(config, state, entries, polled)
         reasons = self._dispatch(config, state, entries, settled, poll_started)
@@ -1898,7 +2245,8 @@ class RunnerEngine:
             and (it.action_label != "approved" or item_key(it.repo, it.number) in reasons)
         ]
         self._publish_queue(state, remaining, reasons)
-        self._send_escalation_emails(config, state, polled)
+        needs_nick_by_repo = self._poll_needs_nick(config, state, polled)
+        self._send_escalation_emails(config, state, polled, needs_nick_by_repo)
         with self._lock:
             self._refresh_status(state)
             self._persist(state)

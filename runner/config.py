@@ -46,6 +46,7 @@ STATE_LABELS = {
     "needs-maker": ("1D76DB", "Ready for Maker agent to implement or fix"),
     "needs-checker": ("FBCA04", "Ready for Checker agent to independently verify"),
     "needs-nick": ("D93F0B", "Escalated to Nick for a decision"),
+    "ci-blocked": ("BFDADC", "Blocked on CI capacity/evidence only (no blocking code defects); Muse may authorize extra rounds"),
     "approved": ("0E8A16", "Verified by Checker and eligible for auto-merge"),
     "fast-lane": ("5319E7", "Maker-only route: skip Checker and auto-merge if tests pass"),
 }
@@ -206,6 +207,7 @@ class RunnerConfig:
     maker_timeout_seconds: int = 3600
     checker_timeout_seconds: int = 1800
     reassign_requests: dict[str, dict[str, str]] = field(default_factory=dict)
+    extra_round_grants: dict[str, dict[str, Any]] = field(default_factory=dict)
     max_slots: int = 3
     # Accounts a new item may be assigned to, besides the dashboard's pair; the most urgent quota goes first
     agent_pool: list[str] = field(default_factory=lambda: list(VALID_AGENTS))
@@ -264,6 +266,7 @@ class RunnerConfig:
             "maker_timeout_seconds": self.maker_timeout_seconds,
             "checker_timeout_seconds": self.checker_timeout_seconds,
             "reassign_requests": self.reassign_requests,
+            "extra_round_grants": self.extra_round_grants,
             "max_slots": self.max_slots,
             "agent_pool": list(self.agent_pool),
             "max_ci_fix_rounds": self.max_ci_fix_rounds,
@@ -286,6 +289,7 @@ class RunnerConfig:
             maker_timeout_seconds=int(data.get("maker_timeout_seconds", 3600)),
             checker_timeout_seconds=int(data.get("checker_timeout_seconds", 1800)),
             reassign_requests=dict(data.get("reassign_requests", {})),
+            extra_round_grants=dict(data.get("extra_round_grants", {})),
             max_slots=int(data.get("max_slots", 3)),
             agent_pool=[str(a) for a in data.get("agent_pool", VALID_AGENTS)],
             max_ci_fix_rounds=int(data.get("max_ci_fix_rounds", 5)),

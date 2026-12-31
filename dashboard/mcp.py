@@ -22,6 +22,8 @@ WRITE_TOOLS = frozenset(
         "remove_watched_repo",
         "reassign_parked_item",
         "confirm_preexisting_item",
+        "authorize_extra_rounds",
+        "resolve_needs_nick",
         "create_task_issue",
     }
 )
@@ -100,7 +102,11 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "get_queue",
-            "description": "Get running slots, items waiting on CI, queued items (with waiting_reason), parked items, and next assignment.",
+            "description": (
+                "Get running slots, items waiting on CI (with separate build-artifact and test status), "
+                "needs_nick items (blocked on Nick with reason, rounds, age, verdict summary), "
+                "queued items (with waiting_reason), parked items, and next assignment."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -270,6 +276,94 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
             "annotations": {"readOnlyHint": False, "idempotentHint": True, "openWorldHint": False},
+        },
+        {
+            "name": "authorize_extra_rounds",
+            "description": (
+                "Authorize extra Maker-Checker rounds for an item blocked only on CI capacity/evidence "
+                "(no blocking code defects), flipping `ci-blocked` back to `needs-checker` or `needs-maker`."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Watched repository slug in 'owner/name' format.",
+                    },
+                    "number": {
+                        "type": "integer",
+                        "description": "PR or issue number to authorize extra rounds for.",
+                        "minimum": 1,
+                    },
+                    "extra_rounds": {
+                        "type": "integer",
+                        "description": "Number of extra rounds to grant (1-5, default 2).",
+                        "minimum": 1,
+                        "maximum": 5,
+                    },
+                    "target_label": {
+                        "type": "string",
+                        "enum": ["needs-checker", "needs-maker"],
+                        "description": "Label to apply after removing ci-blocked (default 'needs-checker').",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["pr", "issue"],
+                        "description": "Whether number refers to a 'pr' (default) or 'issue'.",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional note recorded in the PR/issue comment.",
+                    },
+                },
+                "required": ["repo", "number"],
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": False, "idempotentHint": False, "openWorldHint": True},
+        },
+        {
+            "name": "resolve_needs_nick",
+            "description": (
+                "Act on a needs-nick issue or PR directly: flip to 'needs-maker' (optionally authorizing extra rounds), "
+                "flip to 'needs-checker', 'park' (remove needs-nick while leaving open), or 'close'."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Watched repository slug in 'owner/name' format.",
+                    },
+                    "number": {
+                        "type": "integer",
+                        "description": "PR or issue number.",
+                        "minimum": 1,
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["needs-maker", "needs-checker", "park", "close"],
+                        "description": "Action to perform on the needs-nick item.",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["pr", "issue"],
+                        "description": "Whether number refers to a 'pr' (default) or 'issue'.",
+                    },
+                    "extra_rounds": {
+                        "type": "integer",
+                        "description": "Extra rounds to authorize when flipping to needs-maker/needs-checker (0-5, default 2).",
+                        "minimum": 0,
+                        "maximum": 5,
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional note to post on the GitHub item.",
+                    },
+                },
+                "required": ["repo", "number", "action"],
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": False, "idempotentHint": False, "openWorldHint": True},
         },
         {
             "name": "create_task_issue",
@@ -590,6 +684,7 @@ class MCPDispatcher:
                 "in_flight": payload.get("in_flight"),
                 "slots": payload.get("slots") or {},
                 "ci_pending": payload.get("ci_pending") or {},
+                "needs_nick": payload.get("needs_nick") or [],
                 "queue": payload.get("queue") or [],
                 "parked": payload.get("parked") or {},
             }
@@ -680,6 +775,53 @@ class MCPDispatcher:
             return {
                 "confirmed": f"{repo}#{number}",
                 "watched_repos": (payload.get("config") or {}).get("watched_repos", []),
+            }
+
+        if name == "authorize_extra_rounds":
+            repo = str(args.get("repo") or "").strip()
+            number = int(args.get("number") or 0)
+            if not repo or number <= 0:
+                raise ValueError("Missing 'repo' or valid 'number'")
+            extra_rounds = int(args.get("extra_rounds") or 2)
+            target_label = str(args.get("target_label") or "needs-checker").strip()
+            kind = str(args.get("kind") or "pr").strip()
+            reason = str(args.get("reason") or "")
+            payload = self.app.authorize_extra_rounds(
+                repo=repo,
+                number=number,
+                extra_rounds=extra_rounds,
+                target_label=target_label,
+                kind=kind,
+                reason=reason,
+            )
+            return {
+                "authorized": f"{repo}#{number}",
+                "extra_rounds": extra_rounds,
+                "target_label": target_label,
+                "extra_round_grants": (payload.get("config") or {}).get("extra_round_grants", {}),
+            }
+
+        if name == "resolve_needs_nick":
+            repo = str(args.get("repo") or "").strip()
+            number = int(args.get("number") or 0)
+            action = str(args.get("action") or "").strip()
+            if not repo or number <= 0 or not action:
+                raise ValueError("Missing 'repo', valid 'number', or 'action'")
+            kind = str(args.get("kind") or "pr").strip()
+            extra_rounds = int(args["extra_rounds"]) if args.get("extra_rounds") is not None else 2
+            reason = str(args.get("reason") or "")
+            payload = self.app.resolve_needs_nick_item(
+                repo=repo,
+                number=number,
+                action=action,
+                kind=kind,
+                extra_rounds=extra_rounds,
+                reason=reason,
+            )
+            return {
+                "resolved": f"{repo}#{number}",
+                "action": action,
+                "needs_nick": payload.get("needs_nick") or [],
             }
 
         if name == "create_task_issue":

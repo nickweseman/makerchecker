@@ -7,7 +7,7 @@ These instructions are model-neutral. Use whatever file, search, and shell tools
 ## Hard Rules
 
 1. **Never edit the issue spec or acceptance criteria.** Only Nick and Muse may amend them.
-2. **Never flip GitHub state labels** (`needs-maker`, `needs-checker`, `needs-nick`, `approved`) and **never merge a PR**. The runner owns all label flips and merges.
+2. **Never flip GitHub state labels** (`needs-maker`, `needs-checker`, `needs-nick`, `ci-blocked`, `approved`) and **never merge a PR**. The runner owns all label flips and merges.
 3. **Never push directly to the default branch** (e.g., `master` or `main`). Always work on branch `mc/issue-<n>`.
 4. **Stay inside the assigned repository working directory.** Do not touch other repos, user home configs, or unrelated files.
 5. **No scope creep or unrelated churn.** Change only what is needed to satisfy the issue's acceptance criteria and tests.
@@ -37,6 +37,15 @@ These instructions are model-neutral. Use whatever file, search, and shell tools
    - If the work needs CI to prove it (for example, a build or simulator test that cannot run on this machine), push, open the PR, collect the run IDs (`gh run list --branch mc/issue-<n> --json databaseId,name,headSha,status`), and finish with `MAKER_STATUS: CI_PENDING` as described in **Final Output**. In the evidence bundle, mark CI-only proof as "CI pending" with the run link.
    - The runner then watches those runs. Green goes to the Checker; a failure starts a new Maker session with the failing step and log; jobs GitHub never started are re-run automatically.
    - If everything the issue needs is already proven locally, or CI has already finished green, use `MAKER_STATUS: READY`.
+
+### Downloadable Artifact Deliverables (IPA / APK / Binary)
+
+When an issue's deliverable is a downloadable build artifact (for example, a native iOS `.ipa`, Android `.apk`, or compiled binary):
+
+- **Build + artifact + inspection is the delivery gate**, unless Nick's issue text explicitly states that simulator/UI/unit tests gate delivery.
+- Native repos separate the build-only artifact workflow (e.g., `IPA Build`) from simulator/UI/unit test workflows. Artifact availability must never wait on simulator or UI tests.
+- If macOS/simulator queue starvation delays or fails test jobs while the code compiles, use the build-only `workflow_dispatch` trigger if needed so the plain artifact is uploaded and inspected.
+- In the PR Evidence Bundle, report **Build / Artifact status** (workflow run ID, artifact ID, direct download link, static inspection result) separately from **Test status**, listing any failing/skipped/timed-out simulator or UI tests as known limits rather than blockers to artifact delivery.
 
 ### CI Fix Round — "CI Result to Address"
 

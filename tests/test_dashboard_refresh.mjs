@@ -202,6 +202,69 @@ async function testParallelCheckerAndCiBothVisible() {
   assert.match(ciHtml, /iOS: pending/);
 }
 
+async function testNeedsNickAndSeparateCiLanesRendered() {
+  const page = await bootDashboard({
+    stateImpl: async () =>
+      sampleState({
+        runner: { status: "running", last_poll_at: "2026-12-30T23:41:06Z", commit: "abc" },
+        needs_nick: [
+          {
+            repo: "nickweseman/lift_log_native",
+            kind: "pr",
+            number: 10,
+            title: "Fix PWA/native icon collision (#9)",
+            url: "https://github.com/nickweseman/lift_log_native/pull/10",
+            reason_category: "round cap",
+            reason: "Runner guardrail: reached the 3-round defect cap.",
+            rounds_used: 3,
+            parked_at: "2026-12-30T22:00:00Z",
+            verdict_summary: "VERDICT: DEFECTS — Missing simulator evidence",
+          },
+        ],
+        ci_pending: {
+          "nickweseman/body_tracker_native#5": {
+            repo: "nickweseman/body_tracker_native",
+            kind: "pr",
+            number: 6,
+            issue_number: 5,
+            pr_number: 6,
+            artifact_deliverable: true,
+            tests_gate: false,
+            build_status: "green",
+            test_status: "failed",
+            ci_lanes: {
+              build: {
+                status: "green",
+                runs: [{ id: 101, name: "IPA Build", url: "https://example.test/101", attempt: 1, outcome: "green" }],
+              },
+              test: {
+                status: "failed",
+                runs: [{ id: 102, name: "iOS Simulator Tests", url: "https://example.test/102", attempt: 1, outcome: "real" }],
+              },
+            },
+            parallel_checker: true,
+            label: "needs-checker",
+            status: "watching",
+            since: "2026-12-30T23:35:00Z",
+            last_checked_at: "2026-12-30T23:41:00Z",
+          },
+        },
+      }),
+  });
+  const nnHtml = page.elements.get("needsNickBox").innerHTML;
+  assert.match(nnHtml, /nickweseman\/lift_log_native#10/);
+  assert.match(nnHtml, /round cap/);
+  assert.match(nnHtml, /3 rounds/);
+  assert.match(nnHtml, /Flip → needs-maker/);
+  assert.match(nnHtml, /Flip → needs-checker/);
+  const ciHtml = page.elements.get("ciBox").innerHTML;
+  assert.match(ciHtml, /Build \/ Artifact:/);
+  assert.match(ciHtml, /Tests:/);
+  assert.match(ciHtml, /non-blocking/);
+  assert.match(ciHtml, /IPA Build: green/);
+  assert.match(ciHtml, /iOS Simulator Tests: real/);
+}
+
 const tests = [
   ["poll interval registered", testPollIntervalRegistered],
   ["visibility/focus fetch immediately", testVisibilityAndFocusFetchImmediately],
@@ -212,6 +275,7 @@ const tests = [
   ["unsaved edits survive and defer reload", testUnsavedSelectorEditsSurvivePollAndDeferReload],
   ["scroll preserved", testScrollPreservedAcrossPoll],
   ["parallel checker and CI both visible", testParallelCheckerAndCiBothVisible],
+  ["needs-nick and separate CI lanes rendered", testNeedsNickAndSeparateCiLanesRendered],
 ];
 
 let failed = 0;
