@@ -389,9 +389,10 @@ def parse_merge_order(text: str) -> list[int]:
 
 
 def _last_non_empty_line(text: str) -> str:
+    """The last line with content. Agents often put the final lines in a code block, so its closing fence is skipped."""
     for line in reversed(text.splitlines()):
         stripped = line.strip()
-        if stripped:
+        if stripped and stripped not in ("```", "~~~"):
             return stripped
     return ""
 

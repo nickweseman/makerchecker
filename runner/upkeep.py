@@ -38,6 +38,8 @@ STALL_HOURS = {"needs-maker": 24, "needs-checker": 12, "approved": 3, "ci-blocke
 CI_WAIT_HOURS = 12
 CONFIRM_HOURS = 24
 
+LOGGED_ANSWER_CHARS = 1500  # end of an answer that could not be used, kept in the log
+
 MERGE_NO_CHECKS_SECONDS = 30 * 60
 MERGE_PENDING_SECONDS = 6 * 3600
 MERGE_RERUN_SECONDS = 15 * 60
@@ -95,7 +97,8 @@ class Upkeep:
             hist, failed_tries=tries, failed_agents=failed, resume_work=resume, last_failure=why,
             retry_after=_after(RETRY_WAIT_SECONDS) if tries == MAX_TRIES - 1 else "",
         )
-        self._log(state, "session_retry", f"{hist_key}: {why}; trying again (try {tries + 1} of {MAX_TRIES})", role=role)
+        self._log(state, "session_retry", f"{hist_key}: {why}; trying again (try {tries + 1} of {MAX_TRIES})", role=role,
+                  response_tail=details[-LOGGED_ANSWER_CHARS:])
 
     def _clear_failures(self, hist: dict[str, Any]) -> None:
         self._set(hist, failed_tries=0, failed_agents={}, resume_work=False, last_failure="", retry_after="")
@@ -219,7 +222,10 @@ class Upkeep:
                     self._set(hist, triage=None)  # someone already dealt with it
                     continue
                 asked_by = str((hist.get("locked_assignment") or {}).get(t["role"]) or "")
-                agent = self._pick_account(config, state, {asked_by}, agent_family(asked_by))
+                family, failed_agent = agent_family(asked_by), str(t.get("failed_agent") or "")
+                agent = self._pick_account(config, state, {asked_by, failed_agent}, family)
+                if not agent and failed_agent:
+                    agent = self._pick_account(config, state, {asked_by}, family)
                 if not agent:
                     continue
                 issue_number = int(key.rsplit("#", 1)[1])
@@ -238,14 +244,15 @@ class Upkeep:
             except Exception as exc:
                 self._log(state, "error", f"Second opinion on {key} could not start (will retry): {exc}")
 
-    def _second_opinion_failed(self, state: dict[str, Any], key: str, why: str) -> None:
+    def _second_opinion_failed(self, state: dict[str, Any], key: str, why: str, agent: str = "", answer: str = "") -> None:
         t = self._history(state, key).get("triage")
         if not t:
             return
         tries = int(t.get("tries") or 0) + 1
-        self._set(t, tries=tries, status="nick" if tries >= 2 else "waiting")
+        self._set(t, tries=tries, status="nick" if tries >= 2 else "waiting", failed_agent=agent)
         self._log(state, "second_opinion_failed", f"{key}: no second opinion ({why})"
-                  + ("; it goes to Nick as it is" if tries >= 2 else "; trying once more"))
+                  + ("; it goes to Nick as it is" if tries >= 2 else "; trying once more"),
+                  agent=agent, response_tail=answer[-LOGGED_ANSWER_CHARS:])
 
     def _run_second_opinion(
         self, config: RunnerConfig, state: dict[str, Any], key: str, entry: dict[str, Any], release_login: Callable[[], None]
@@ -277,7 +284,7 @@ class Upkeep:
         git_ops.enforce_checker_readonly(cwd)
         found = adapters.parse_triage(result.response_text) if result.ok else None
         if not found:
-            self._second_opinion_failed(state, key, result.error or "no valid final line")
+            self._second_opinion_failed(state, key, result.error or "no valid final line", agent, result.response_text)
             return
         view = (self.gh.get_pr if t["kind"] == "pr" else self.gh.get_issue)(repo, t["number"])
         if view.get("state") != "OPEN" or "needs-nick" not in {l["name"] for l in view.get("labels") or []}:

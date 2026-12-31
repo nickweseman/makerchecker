@@ -258,6 +258,42 @@ class TestSecondOpinion(UpkeepCase):
         self.tick()
         self.assertNotIn("triage", [s[1] for s in self.sessions])
 
+    def test_answer_in_a_code_block_is_used(self) -> None:
+        # lift_log_native PR 27, 2026-12-31: TRIAGE.md shows the final lines in a code block, so Grok wrote them in one
+        self.reply["triage"] = f"Both defects are real.\n\n```text\n{ANSWER}\n```\n"
+        self.gh.add(A, 1, "issue", "needs-maker")
+        self.tick()
+        st = self.tick()
+        self.assertEqual(self.gh.labels(A, 1), {"needs-maker"})
+        self.assertEqual(st["item_history"][KEY]["guidance"], "SPEC.md says metric units.")
+
+    def test_final_line_parsers_skip_only_a_closing_fence(self) -> None:
+        for fence in ("```", "~~~"):
+            self.assertEqual(adapters.parse_verdict(f"{fence}\nVERDICT: DEFECTS\n{fence}\n"), "DEFECTS")
+            self.assertEqual(adapters.parse_maker_status(f"{fence}text\nMAKER_STATUS: READY\n{fence}"), "READY")
+        self.assertIsNone(adapters.parse_verdict("VERDICT: APPROVED\nbut A2 fails"))
+        self.assertIsNone(adapters.parse_verdict("```\nVERDICT: APPROVED\n```\nbut A2 fails"))
+        self.assertIsNone(adapters.parse_verdict("```"))
+
+    def test_second_try_uses_another_account_and_the_unusable_answer_is_logged(self) -> None:
+        self.reply["triage"] = "no idea"
+        self.gh.add(A, 1, "issue", "needs-maker")
+        for _ in range(3):
+            self.tick()
+        maker, first, second = (s[0] for s in self.sessions)
+        self.assertEqual(len({maker, first, second}), 3)
+        failed = self.events("second_opinion_failed")
+        self.assertEqual([(e["data"]["agent"], e["data"]["response_tail"]) for e in failed],
+                         [(first, "no idea"), (second, "no idea")])
+
+    def test_second_try_repeats_the_account_when_no_other_is_free(self) -> None:
+        self.write_config(second_opinion=True, maker="claude", checker=AGY1, agent_pool=["claude", AGY1])
+        self.reply["triage"] = "no idea"
+        self.gh.add(A, 1, "issue", "needs-maker")
+        for _ in range(3):
+            self.tick()
+        self.assertEqual([s[0] for s in self.sessions], ["claude", AGY1, AGY1])
+
     def test_unusable_opinion_is_tried_twice_then_goes_to_nick(self) -> None:
         self.reply["triage"] = "no idea"
         self.gh.add(A, 1, "issue", "needs-maker")
