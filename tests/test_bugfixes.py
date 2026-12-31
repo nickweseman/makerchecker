@@ -121,7 +121,8 @@ class TestRunnerLoopBugfixes(EngineCase):
 
         st = self.tick()
         self.assertEqual(sorted(st["ci_pending"][f"{A}#1"]["run_ids"]), [1000015, 1000025])
-        self.assertEqual(self.gh.labels(A, 1), {"needs-maker"})
+        self.assertEqual(self.gh.labels(A, 1), set())
+        self.assertNotIn("needs-nick", self.gh.labels(A, 2))
 
     def test_capacity_rerun_network_error_does_not_burn_attempt(self) -> None:
         self.start_ci_wait()

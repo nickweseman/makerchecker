@@ -292,7 +292,7 @@
     return hr < 48 ? `${hr}h ago` : `${Math.floor(hr / 24)}d ago`;
   }
 
-  function renderSlot(f) {
+  function renderSlot(f, ciPendingMap = {}) {
     const locked = f.locked_assignment || {};
     const num = f.pr_number || f.issue_number;
     const url = ghIssueUrl(f.repo, num, Boolean(f.pr_number));
@@ -302,6 +302,8 @@
     const mergeStepCls = role === "verify" ? "active" : "";
     const roleText = role === "verify" ? "fast-lane tests" : f.role;
     const elapsed = formatElapsed(f.started_at);
+    const slotKey = `${f.repo}#${f.issue_number || f.pr_number}`;
+    const hasCiWait = Boolean(ciPendingMap && ciPendingMap[slotKey]);
     return `
       <div class="inflight-card">
         <div class="inflight-top">
@@ -311,7 +313,10 @@
             </div>
             <div class="small muted">Slot ${escapeHtml(f.slot || 1)} · started ${escapeHtml(formatCentralTime(f.started_at || "", true))}${elapsed ? ` (${elapsed} elapsed)` : ""}</div>
           </div>
-          <span class="pill pill-running"><span class="dot"></span>${escapeHtml(roleText)} · round ${escapeHtml(f.round)}</span>
+          <div class="row-gap">
+            ${hasCiWait ? `<span class="pill pill-muted pill-xs">CI waiting in parallel</span>` : ""}
+            <span class="pill pill-running"><span class="dot"></span>${escapeHtml(roleText)} · round ${escapeHtml(f.round)}</span>
+          </div>
         </div>
 
         <div class="stepper" aria-label="Pipeline stage">
@@ -332,7 +337,7 @@
       </div>`;
   }
 
-  function renderCiWait([key, w]) {
+  function renderCiWait([key, w], slotByItemKey = {}) {
     const runs = (w.runs || [])
       .map((r) => {
         const tries = ((w.reruns || {})[r.id] || {}).count || 0;
@@ -344,12 +349,21 @@
     const url = ghIssueUrl(w.repo, w.number, w.kind === "pr");
     const waitingFor = formatElapsed(w.since);
     const checkedAgo = formatElapsed(w.last_checked_at);
+    const slot = slotByItemKey[key];
+    let checkerPill = "";
+    if (slot && String(slot.role || "").toLowerCase() === "checker") {
+      checkerPill = `<span class="pill pill-running pill-xs"><span class="dot"></span>checker running (slot ${escapeHtml(slot.slot || 1)})</span>`;
+    } else if (w.parallel_checker && w.label === "approved") {
+      checkerPill = `<span class="pill pill-ok pill-xs">checker approved · waiting on CI</span>`;
+    } else if (w.parallel_checker && w.label === "needs-checker") {
+      checkerPill = `<span class="pill pill-purple pill-xs">checker queued</span>`;
+    }
     return `
       <div class="parked-item">
         <div>
           <a class="gh-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(key)}</a>
           <span class="small muted">${waitingFor ? `waiting ${escapeHtml(waitingFor)}` : "waiting"}${checkedAgo ? ` · checked ${escapeHtml(checkedAgo)} ago` : ""}</span>
-          <div class="row-gap mt-8">${w.status === "green" ? `<span class="pill pill-ok pill-xs">CI green, fast-lane tests next</span>` : runs || `<span class="small muted">Looking for its CI runs…</span>`}</div>
+          <div class="row-gap mt-8">${checkerPill}${w.status === "green" ? `<span class="pill pill-ok pill-xs">CI green, fast-lane tests next</span>` : runs || `<span class="small muted">Looking for its CI runs…</span>`}</div>
         </div>
       </div>`;
   }
@@ -619,18 +633,23 @@
     }
     renderQuotaRefresh(st.quota_refresh || {});
 
-    // Running slots
+    // Running slots & Waiting on CI (both remain independently visible when overlapping)
+    const ciPendingMap = st.ci_pending || {};
+    const slotByItemKey = {};
+    for (const f of slots) {
+      slotByItemKey[`${f.repo}#${f.issue_number || f.pr_number}`] = f;
+    }
     $("slotCount").textContent = `${slots.length} of ${maxSlots} slots in use`;
     if (slots.length === 0) {
       $("inFlightBox").className = "empty-state";
       $("inFlightBox").textContent = "No session running — runner is standing by.";
     } else {
       $("inFlightBox").className = "slot-list";
-      $("inFlightBox").innerHTML = slots.map(renderSlot).join("");
+      $("inFlightBox").innerHTML = slots.map((f) => renderSlot(f, ciPendingMap)).join("");
     }
 
     // Waiting on CI
-    $("ciBox").innerHTML = ciEntries.length ? ciEntries.map(renderCiWait).join("") : "No items are waiting on CI.";
+    $("ciBox").innerHTML = ciEntries.length ? ciEntries.map((entry) => renderCiWait(entry, slotByItemKey)).join("") : "No items are waiting on CI.";
     $("ciBox").className = ciEntries.length ? "watched-list" : "empty-state";
 
     // Parked items

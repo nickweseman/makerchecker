@@ -117,6 +117,9 @@ class StatefulGitHub:
         self.items[(repo, number)]["state"] = "MERGED"
 
     def get_branch_sha(self, repo: str, branch: str) -> str:
+        pr = self.find_open_pr_for_branch(repo, branch)
+        if pr and pr.get("headRefOid"):
+            return str(pr["headRefOid"])
         return SHA
 
     def get_run(self, repo: str, run_id: int) -> dict | None:
@@ -259,24 +262,24 @@ class TestCiPending(EngineCase):
         self.assertEqual([s[2] for s in self.sessions], [A])
         self.assertEqual(st["slots"], {})
         self.assertEqual(st["ci_pending"][f"{A}#1"]["reported_run_ids"], [1000001])
+        self.assertEqual(self.gh.labels(A, 1), set())
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
 
         self.held(B)
-        st = self.tick()  # the very next poll, with A's CI still running
+        st = self.tick()  # repo fairness: B gets the single slot while A's PR waits for a slot + CI
         self.assertEqual([s[2] for s in self.sessions], [A, B])
         self.assertEqual(st["ci_pending"][f"{A}#1"]["runs"][0]["outcome"], "pending")
         self.assertEqual([e["repo"] for e in st["slots"].values()], [B])
-        self.assertEqual(self.gh.labels(A, 1), {"needs-maker"})  # labels unchanged while waiting
         order = [e["event"] for e in self.eng.logger.tail if e["event"] in ("maker_start", "ci_pending")]
         self.assertEqual(order[:3], ["maker_start", "ci_pending", "maker_start"])
 
     def test_green_ci_goes_to_checker_then_merges(self) -> None:
         self.gh.runs[1000001] = run_json(1000001)
         self.start_ci_wait()
-        st = self.tick()  # green
-        self.assertEqual(st["ci_pending"], {})
         self.assertEqual(self.gh.labels(A, 1), set())
         self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
-        self.tick()  # checker approves
+        st = self.tick()  # CI green + checker approves in parallel
+        self.assertEqual(st["ci_pending"], {})
         self.assertEqual(self.gh.labels(A, 2), {"approved"})
         self.tick()  # merge
         self.assertEqual(self.gh.merged, [(A, 2)])
@@ -291,16 +294,16 @@ class TestCiPending(EngineCase):
             self.tick()
             self.tick()  # same attempt still showing: must not re-run twice
             self.assertEqual(len(self.gh.reruns), attempt)
-            self.assertEqual(self.gh.labels(A, 1), {"needs-maker"})
+            self.assertNotIn("needs-nick", self.gh.labels(A, 2))
         self.gh.runs[1000001] = run_json(1000001, conclusion="cancelled", attempt=4)
         st = self.tick()
         self.assertEqual(self.gh.reruns, [1000001] * 3)
-        self.assertEqual(self.gh.labels(A, 1), {"needs-nick"})
+        self.assertEqual(self.gh.labels(A, 2), {"needs-nick"})
         self.assertEqual(st["ci_pending"], {})
         evidence = self.gh.comments[-1][2]
         self.assertIn(NOT_ACQUIRED, evidence)
         self.assertIn("attempt 4", evidence)
-        self.assertEqual(len(self.sessions), 1)  # no agent session beyond the original maker
+        self.assertEqual(self.gh.merged, [])
 
     def test_a3_real_failure_requeues_maker_with_step_and_log(self) -> None:
         self.gh.runs[1000001] = run_json(1000001, conclusion="failure")
@@ -315,7 +318,8 @@ class TestCiPending(EngineCase):
             "2026-12-30T00:50:11.00Z Cleaning up orphan processes\n"
         )
         self.start_ci_wait()
-        self.tick()
+        self.tick()  # CI failure flips PR 2 back to needs-maker
+        self.tick()  # maker runs round 2 with CI feedback
         self.assertEqual(self.gh.reruns, [])
         self.assertEqual([s[1] for s in self.sessions], ["maker", "maker"])
         comment = next(c for c in self.gh.comments if c[:2] == (A, 2))[2]
@@ -332,22 +336,27 @@ class TestCiPending(EngineCase):
         self.gh.runs[1000001] = run_json(1000001, conclusion="failure")
         self.gh.jobs[1000001] = [job_json(21, "tests", "failure", [("Run", "failure")])]
         self.start_ci_wait()
-        self.tick()
-        self.tick()
+        self.tick()  # failure 1 -> flips PR 2 to needs-maker
+        self.tick()  # maker round 2 exits CI_PENDING
+        self.tick()  # failure 2 -> escalates PR 2 to needs-nick
         self.assertEqual(len(self.sessions), 2)
-        self.assertEqual(self.gh.labels(A, 1), {"needs-nick"})
+        self.assertEqual(self.gh.labels(A, 2), {"needs-nick"})
 
     def test_a6_restart_resumes_watching(self) -> None:
         self.gh.runs[1000001] = run_json(1000001, "in_progress", None)
         self.start_ci_wait()
-        self.tick()
+        self.tick()  # checker runs in parallel and approves while CI is still pending
+        self.assertEqual([s[1] for s in self.sessions], ["maker", "checker"])
+        self.assertEqual(self.gh.labels(A, 2), {"approved"})
+        self.assertEqual(self.gh.merged, [])
         self.eng = self.make_engine()  # new process: only state.json carries over
         self.assertIn(f"{A}#1", self.eng.state["ci_pending"])
         self.tick()
-        self.assertEqual(len(self.sessions), 1)  # not relaunched
+        self.assertEqual(len(self.sessions), 2)  # not relaunched
+        self.assertEqual(self.gh.merged, [])
         self.gh.runs[1000001] = run_json(1000001)
         self.tick()
-        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+        self.assertEqual(self.gh.merged, [(A, 2)])
 
     def test_fast_lane_after_green_ci_runs_tests_and_skips_checker(self) -> None:
         self.write_config(watched_repos=[config.WatchedRepo(repo=A, test_command="run-tests")])
@@ -365,7 +374,7 @@ class TestCiPending(EngineCase):
     def test_nick_pulling_the_item_stops_the_watch(self) -> None:
         self.gh.runs[1000001] = run_json(1000001, "in_progress", None)
         self.start_ci_wait()
-        self.gh.flip_label(A, "issue", 1, "needs-maker", "needs-nick")
+        self.gh.flip_label(A, "pr", 2, "needs-checker", "needs-nick")
         self.assertEqual(self.tick()["ci_pending"], {})
 
     def test_missing_run_ids_are_found_and_superseded_run_is_replaced(self) -> None:
@@ -596,6 +605,195 @@ class TestWorktrees(unittest.TestCase):
             removed = git_ops.cleanup_item_worktrees("o/r", 1, "mc/issue-1", home=home)
             self.assertEqual(len(removed), 3)
             self.assertEqual([p.name for p in two.parent.iterdir()], ["issue-2-maker"])
+
+
+class TestParallelCheckerAndCi(EngineCase):
+    SHA2 = "b" * 40
+    SHA3 = "c" * 40
+
+    def test_a1_checker_starts_while_ci_pending_and_merge_requires_both_same_sha(self) -> None:
+        self.gh.runs[1000001] = run_json(1000001, "in_progress", None)
+        self.gh.checks = [
+            {"id": 901, "name": "iOS", "status": "in_progress", "conclusion": None,
+             "app": {"slug": "github-actions", "name": "github-actions"},
+             "details_url": "https://example.test/o/alpha/actions/runs/1000001/job/1"},
+        ]
+        self.start_ci_wait()
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+        self.assertIn(f"{A}#1", self.eng.state["ci_pending"])
+
+        # Hold checker in its slot while CI is still pending -> BOTH slot and ci_pending are active
+        self.held(A)
+        st = self.tick()
+        self.assertEqual([s[1] for s in self.sessions], ["maker", "checker"])
+        self.assertEqual(len(st["slots"]), 1)
+        slot = next(iter(st["slots"].values()))
+        self.assertEqual((slot["role"], slot["pr_number"]), ("checker", 2))
+        self.assertIn(f"{A}#1", st["ci_pending"])
+        self.assertEqual(st["ci_pending"][f"{A}#1"]["runs"][0]["outcome"], "pending")
+        self.assertIn("Watching CI", st["runner"]["status_reason"])
+        self.assertEqual(self.gh.merged, [])
+
+        # Checker approves while CI is still pending -> merge MUST stay blocked
+        self.hold[A].set()
+        self.settle()
+        self.assertEqual(self.gh.labels(A, 2), {"approved"})
+        self.assertEqual(self.eng.state["item_history"][f"{A}#1"]["approved_sha"], SHA)
+        st = self.tick()
+        self.assertEqual(self.gh.merged, [])
+        self.assertIn(f"{A}#1", st["ci_pending"])
+
+        # CI turns green for the same head SHA -> merge proceeds
+        self.gh.runs[1000001] = run_json(1000001, "completed", "success")
+        self.gh.checks = [
+            {"id": 901, "name": "iOS", "status": "completed", "conclusion": "success",
+             "app": {"slug": "github-actions", "name": "github-actions"},
+             "details_url": "https://example.test/o/alpha/actions/runs/1000001/job/1"},
+        ]
+        st = self.tick()
+        self.assertEqual(self.gh.merged, [(A, 2)])
+        self.assertEqual(self.gh.merge_pins, [SHA])
+        self.assertEqual(st["ci_pending"], {})
+
+    def test_a1_ci_green_does_not_merge_while_checker_pending_or_defects(self) -> None:
+        self.gh.runs[1000001] = run_json(1000001, "in_progress", None)
+        self.start_ci_wait()
+        self.held(A)
+        self.reply["checker"] = "VERDICT: DEFECTS"
+        self.tick()  # checker is now running in slot while CI is pending
+
+        # CI goes green while checker is still running -> must NOT merge
+        self.gh.runs[1000001] = run_json(1000001, "completed", "success")
+        self.tick()
+        self.assertEqual(self.gh.merged, [])
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+
+        # Checker returns DEFECTS -> goes back to maker round 2, no merge
+        self.hold[A].set()
+        self.settle()
+        self.assertEqual(self.gh.merged, [])
+        self.assertEqual(self.gh.labels(A, 2), {"needs-maker"})
+        self.assertEqual(self.eng.state["ci_pending"], {})
+
+        # Maker round 2 pushes SHA2 and exits CI_PENDING -> parallel CI + checker again
+        self.hold.pop(A)
+        self.gh.items[(A, 2)]["headRefOid"] = self.SHA2
+        self.gh.runs[1000002] = run_json(1000002, "in_progress", None, head_sha=self.SHA2)
+        self.reply["maker"] = "round 2\nCI_BRANCH: mc/issue-1\nCI_PR: 2\nCI_RUNS: 1000002\nMAKER_STATUS: CI_PENDING"
+        self.reply["checker"] = "VERDICT: APPROVED"
+        st = self.tick()  # maker round 2 finishes CI_PENDING
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+        self.assertIn(f"{A}#1", st["ci_pending"])
+
+        self.tick()  # checker approves SHA2 while CI is pending
+        self.assertEqual(self.gh.labels(A, 2), {"approved"})
+        self.assertEqual(self.gh.merged, [])
+
+        self.gh.runs[1000002] = run_json(1000002, "completed", "success", head_sha=self.SHA2)
+        self.tick()  # CI green on SHA2 -> merges pinned to SHA2
+        self.assertEqual(self.gh.merged, [(A, 2)])
+        self.assertEqual(self.gh.merge_pins, [self.SHA2])
+
+    def test_a2_ci_fails_after_checker_approves_returns_to_maker_with_evidence(self) -> None:
+        self.gh.runs[1000001] = run_json(1000001, "in_progress", None)
+        self.start_ci_wait()
+        self.tick()  # checker approves SHA while CI is still pending
+        self.assertEqual(self.gh.labels(A, 2), {"approved"})
+        self.assertEqual(self.eng.state["item_history"][f"{A}#1"]["approved_sha"], SHA)
+        self.assertEqual(self.gh.merged, [])
+
+        # CI later fails with real failure + log excerpt
+        self.gh.runs[1000001] = run_json(1000001, "completed", "failure")
+        self.gh.jobs[1000001] = [job_json(55, "iOS-sim", "failure", [("Build & Test", "failure")])]
+        self.gh.logs[55] = "2026-12-30T19:30:00Z ##[error]TestLiftLog failed: expected 3"
+        st = self.tick()
+        self.assertEqual(self.gh.merged, [])
+        self.assertEqual(self.gh.labels(A, 2), {"needs-maker"})
+        self.assertIsNone(st["item_history"][f"{A}#1"]["approved_sha"])
+        self.assertEqual(st["item_history"][f"{A}#1"]["verdicts_count"], 1)
+        self.assertEqual(st["ci_pending"], {})
+
+        # Next tick launches maker round 2 with full CI failure evidence (run ID, job, step, log)
+        self.tick()
+        self.assertEqual([s[1] for s in self.sessions], ["maker", "checker", "maker"])
+        maker_prompt = self.prompts[-1]
+        for token in ("1000001", "iOS-sim", "Build & Test", "TestLiftLog failed: expected 3"):
+            self.assertIn(token, maker_prompt)
+
+    def test_a2_stale_checker_verdict_and_stale_approval_do_not_apply_to_new_head(self) -> None:
+        self.gh.add(A, 1, "issue")
+        self.gh.add(A, 2, "pr", "needs-checker", branch="mc/issue-1", body="Closes #1")
+        self.held(A)
+        self.reply["checker"] = "VERDICT: APPROVED"
+        self.tick()  # checker starts reviewing SHA
+
+        # Maker pushes SHA2 while checker is still reviewing SHA
+        self.gh.items[(A, 2)]["headRefOid"] = self.SHA2
+        self.hold[A].set()
+        self.settle()
+        # Stale APPROVED verdict must NOT approve SHA2 or merge; stays needs-checker
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+        self.assertEqual(self.gh.merged, [])
+        self.assertFalse(self.eng.state["item_history"].get(f"{A}#1", {}).get("approved_sha"))
+        self.assertEqual(len(self.events("checker_stale_verdict")), 1)
+
+        # Next tick re-queues checker for SHA2; head moves to SHA3 and stale DEFECTS must NOT block SHA3
+        self.held(A)
+        self.reply["checker"] = "VERDICT: DEFECTS"
+        self.tick()
+        self.gh.items[(A, 2)]["headRefOid"] = self.SHA3
+        self.hold[A].set()
+        self.settle()
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+        self.assertEqual(self.eng.state["item_history"].get(f"{A}#1", {}).get("verdicts_count", 0), 0)
+        self.assertEqual(len(self.events("checker_stale_verdict")), 2)
+
+        # Fresh review on SHA3 approves, then if head moves before merge, stale approval is rejected
+        self.hold.pop(A)
+        self.reply["checker"] = "VERDICT: APPROVED"
+        self.tick()
+        self.assertEqual(self.gh.labels(A, 2), {"approved"})
+        self.assertEqual(self.eng.state["item_history"][f"{A}#1"]["approved_sha"], self.SHA3)
+
+        # Simulate head moving to a 4th SHA after approval -> merge gate rejects stale approval
+        sha4 = "d" * 40
+        self.gh.items[(A, 2)]["headRefOid"] = sha4
+        self.tick()
+        self.assertEqual(self.gh.merged, [])
+        self.assertEqual(self.gh.labels(A, 2), {"needs-checker"})
+        self.assertEqual(len(self.events("merge_gate_stale_approval")), 1)
+
+        # Checker approves sha4 -> merges pinned to sha4
+        self.tick()
+        self.assertEqual(self.gh.labels(A, 2), {"approved"})
+        self.tick()
+        self.assertEqual(self.gh.merged, [(A, 2)])
+        self.assertEqual(self.gh.merge_pins, [sha4])
+
+    def test_legacy_ci_pending_watch_upgrades_to_parallel_checker(self) -> None:
+        self.gh.add(A, 9, "issue", "needs-maker")
+        self.gh.add(A, 10, "pr", branch="mc/issue-9", body="Closes #9")
+        self.gh.runs[52875889963] = run_json(52875889963, "in_progress", None, head_branch="mc/issue-9")
+        # Exact legacy state.json shape (no parallel_checker field, kind="issue", pr_number=None)
+        self.eng.state["ci_pending"][f"{A}#9"] = {
+            "repo": A, "kind": "issue", "number": 9, "issue_number": 9, "pr_number": None,
+            "branch": "mc/issue-9", "round": 1, "fast_lane": False,
+            "locked_assignment": {"maker": "claude", "checker": AGY1},
+            "reported_run_ids": [52875889963], "head_sha": SHA, "run_ids": [52875889963],
+            "reruns": {}, "runs": [], "status": "watching",
+            "since": "2026-12-30T19:07:21Z", "head_since": "2026-12-30T19:08:47Z", "last_checked_at": None,
+        }
+        st = self.tick()  # upgrades watch and flips PR #10 -> needs-checker
+        self.assertEqual(self.gh.labels(A, 9), set())
+        self.assertEqual(self.gh.labels(A, 10), {"needs-checker"})
+        self.assertTrue(st["ci_pending"][f"{A}#9"]["parallel_checker"])
+        self.assertEqual(st["ci_pending"][f"{A}#9"]["pr_number"], 10)
+
+        self.held(A)
+        st = self.tick()  # checker starts immediately while CI is still in_progress
+        self.assertEqual(self.sessions, [(AGY1, "checker", A)])
+        self.assertEqual(len(st["slots"]), 1)
+        self.assertIn(f"{A}#9", st["ci_pending"])
 
 
 if __name__ == "__main__":
