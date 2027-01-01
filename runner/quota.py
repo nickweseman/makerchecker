@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +20,7 @@ from .accounts import (
     restore_agy_account_if_safe,
     switch_agy_headless,
 )
-from .config import NO_WINDOW, agy_email, is_agy_agent, utc_now_iso
+from .config import NO_WINDOW, agy_email, get_log_path, is_agy_agent, utc_now_iso
 
 # Spec thresholds (Nick, Dec 27, 2026)
 AGY_MIN_5H_PCT = 20.0
@@ -27,6 +28,10 @@ AGY_MIN_WEEKLY_PCT = 15.0
 CLAUDE_MIN_SESSION_PCT = 15.0
 CLAUDE_MIN_WEEKLY_PCT = 10.0
 GROK_MIN_WEEKLY_PCT = 15.0
+
+GROK_USAGE_TIMEOUT_SECONDS = 60
+GROK_USAGE_ATTEMPTS = 2  # a second one only after a timeout
+GROK_DEBUG_LOGS_KEPT = 10
 
 CLAIM_MAX_AGE_SECONDS = 15 * 60  # an account is never claimed on quota older than this
 
@@ -189,29 +194,62 @@ def parse_grok_usage_json(raw_text: str) -> QuotaCheckResult:
     )
 
 
-def check_grok_quota(timeout: int = 30) -> QuotaCheckResult:
+def _keep_grok_debug(debug_file: Path, note: str) -> str:
+    """Keep the debug log of a failed check in the runner's logs folder. Returns its path, or ""."""
+    try:
+        logs = get_log_path().parent
+        logs.mkdir(parents=True, exist_ok=True)
+        text = debug_file.read_text(encoding="utf-8", errors="replace") if debug_file.exists() else ""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        kept = logs / f"grok-usage-failed-{stamp}.log"
+        kept.write_text(f"{note}\n\n{text}", encoding="utf-8")
+        for old in sorted(logs.glob("grok-usage-failed-*.log"))[:-GROK_DEBUG_LOGS_KEPT]:
+            old.unlink(missing_ok=True)
+        return str(kept)
+    except OSError:
+        return ""
+
+
+def check_grok_quota(timeout: int = GROK_USAGE_TIMEOUT_SECONDS) -> QuotaCheckResult:
+    """Run `grok usage`, which first has to start Grok's background helper. On some runs the helper
+    never comes up, so a timed-out check is tried once more, and a failure keeps its debug log."""
     exe = find_grok_exe()
     if not exe:
         return QuotaCheckResult(agent="grok", ok=False, error="grok.exe not found")
-    try:
-        proc = subprocess.run(
-            [str(exe), "usage", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=clean_grok_env(),
-            stdin=subprocess.DEVNULL,
-            creationflags=NO_WINDOW,
-        )
-        if proc.returncode != 0 and not proc.stdout.strip():
-            return QuotaCheckResult(
-                agent="grok",
-                ok=False,
-                error=f"grok usage failed ({proc.returncode}): {proc.stderr.strip()}",
-            )
-        return parse_grok_usage_json(proc.stdout)
-    except Exception as exc:
-        return QuotaCheckResult(agent="grok", ok=False, error=str(exc))
+    result = QuotaCheckResult(agent="grok", ok=False, error="grok usage was not run")
+    with tempfile.TemporaryDirectory(prefix="grok-usage-", ignore_cleanup_errors=True) as tmp:
+        for attempt in range(1, GROK_USAGE_ATTEMPTS + 1):
+            debug_file = Path(tmp) / f"debug-{attempt}.log"
+            timed_out = False
+            try:
+                proc = subprocess.run(
+                    [str(exe), "usage", "--json", "--debug-file", str(debug_file)],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=clean_grok_env(),
+                    stdin=subprocess.DEVNULL,
+                    creationflags=NO_WINDOW,
+                )
+                if proc.returncode != 0 and not proc.stdout.strip():
+                    error = f"grok usage failed ({proc.returncode}): {proc.stderr.strip()}"
+                    result = QuotaCheckResult(agent="grok", ok=False, error=error)
+                else:
+                    result = parse_grok_usage_json(proc.stdout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                error = f"grok usage gave no answer within {timeout} seconds (attempt {attempt} of {GROK_USAGE_ATTEMPTS})"
+                result = QuotaCheckResult(agent="grok", ok=False, error=error)
+            except Exception as exc:
+                result = QuotaCheckResult(agent="grok", ok=False, error=str(exc))
+            if not result.error:
+                return result
+            kept = _keep_grok_debug(debug_file, f"{utc_now_iso()} attempt {attempt}: {result.error}")
+            if kept:
+                result.error += f"; debug log: {Path(kept).name}"
+            if not timed_out:
+                break
+    return result
 
 
 def parse_agy_usage_json(raw_text: str, agent: str) -> QuotaCheckResult:

@@ -3,8 +3,13 @@
 Maker-Checker Agent System (`makerchecker.nickweseman.com`, repo `nickweseman/makerchecker`).
 Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
-## Status (as of 2026-12-31)
+## Status (as of 2027-01-01)
 
+- **Grok quota check: longer limit, one retry, saved debug log (approved by Nick 2027-01-01).**
+  - Why: `grok usage --json` first starts Grok's background helper (agent-host daemon), usually in 2-18 s. In streaks it does not come up within the old 30 s limit: every scheduled check from 2026-12-31 21:54 to 2027-01-01 11:27 Central failed, then checks by hand passed in 3-7 s. **Why the helper stalls is not known.** Login, quota, Antigravity, sleep, battery, runner restarts and process priority do not explain it.
+  - `check_grok_quota` in `runner/quota.py`: 60 s limit, and a second try after a timeout only. A poll can therefore wait up to 2 minutes on it.
+  - Each failed try keeps Grok's `--debug-file` output as `logs\grok-usage-failed-<UTC time>.log` in the runner's home folder (newest 10), and the error names the file.
+  - **Verified:** 271/271 tests (5 new), a real check, and a real forced timeout whose logs end at the helper's start. **Not verified:** that it gets through a real streak. If the helper stays stuck for the whole streak, it will not.
 - **Watched Repositories starts closed (requested by Nick 2026-12-31).** The card shows only the repo count; a click opens the add form and the list. It stays open through refreshes and closes again on a page reload. A repo's setup errors are only visible while it is open. Checked in the built-in Chromium, not in Edge.
 - **"Recently Completed" card at the bottom of the dashboard (requested by Nick 2026-12-31): LIVE since 2026-12-31 15:18 Central (`d26b70f`).** The runner updated itself and filled the list with 20 merges. The first new merge, `lift_log_native` PR 27, was added with its maker, checker and passed checks.
   - Shows the last 20 PRs the runner merged, newest first: link, title, merge time, maker and checker, and how the checks on the default branch ended.
@@ -402,6 +407,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 
 ## Where work picks up next
 
+- **Next Grok quota failure:** read the newest `grok-usage-failed-*.log` after the `daemon::spawn` lines to see where the helper stalls. A kept log followed by a good check means the retry helped.
 - **In progress at 2026-12-30 12:30 Central** (check the labels for the current state): makers running on `home#1` (PR 2 open), `murdoku#1` and `repair_tracker#1`, and `index#3` queued. After each of the first three merges, check in its Pages build log that the migration step ran. Nick's decision for the first three: D1 migrations run inside the Pages build when `CF_PAGES_BRANCH=master`, with the token and account ID as Production variables, and no GitHub Actions deploy path. Both values are in the secrets store for those apps.
 - **`maker-deploy` cannot read Workers logs or KV, or edit DNS.** An item that needs those (`index#3` A5 may) ends in `needs-nick` unless a synthetic test is accepted.
 - **Waiting on Nick:** a warranty test capture (proves the confirmation email), and whether to use a D1-only token for the three Pages apps (see "Maker Cloudflare login").

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -337,6 +338,69 @@ class TestGrokFamilyRankingAndDashboard(EngineCase):
         payload = app.update_assignment({"agent_pool": ["claude", AGY1, AGY2, AGY3]})
         self.assertNotIn("grok", payload["config"]["agent_pool"])
         self.assertNotIn("grok", config.load_config(self.home).agent_pool)
+
+
+class TestGrokUsageRetry(unittest.TestCase):
+    GOOD = json.dumps({"status": "ok", "usedPercent": 7, "resetsAt": "2027-01-06T21:41:50Z"})
+
+    def run_check(self, outcomes: list) -> tuple[quota.QuotaCheckResult, list, list[str]]:
+        calls: list = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            Path(cmd[cmd.index("--debug-file") + 1]).write_text(f"debug of run {len(calls)}", encoding="utf-8")
+            outcome = outcomes[len(calls) - 1]
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return subprocess.CompletedProcess(cmd, *outcome)
+
+        with (
+            tempfile.TemporaryDirectory() as home,
+            mock.patch.dict(os.environ, {"MAKERCHECKER_HOME": home}),
+            mock.patch.object(quota, "find_grok_exe", return_value=Path("grok.exe")),
+            mock.patch.object(quota.subprocess, "run", side_effect=fake_run),
+        ):
+            res = quota.check_grok_quota()
+            logs = config.get_log_path().parent
+            kept = [p.read_text(encoding="utf-8") for p in sorted(logs.glob("grok-usage-failed-*.log"))]
+        return res, calls, kept
+
+    def test_good_check_runs_once_and_keeps_no_log(self) -> None:
+        res, calls, kept = self.run_check([(0, self.GOOD, "")])
+        self.assertTrue(res.ok)
+        self.assertEqual((len(calls), kept), (1, []))
+        self.assertEqual(calls[0][1]["timeout"], 60)
+
+    def test_timeout_is_tried_again_and_its_debug_log_kept(self) -> None:
+        res, calls, kept = self.run_check(["timeout", (0, self.GOOD, "")])
+        self.assertTrue(res.ok)
+        self.assertEqual(res.error, "")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(kept), 1)
+        self.assertIn("debug of run 1", kept[0])
+
+    def test_two_timeouts_report_an_error_naming_the_log(self) -> None:
+        res, calls, kept = self.run_check(["timeout", "timeout"])
+        self.assertFalse(res.ok)
+        self.assertIn("no answer within 60 seconds (attempt 2 of 2)", res.error)
+        self.assertIn("grok-usage-failed-", res.error)
+        self.assertEqual((len(calls), len(kept)), (2, 2))
+
+    def test_other_failures_are_not_tried_again(self) -> None:
+        res, calls, kept = self.run_check([(1, "", "not signed in")])
+        self.assertIn("not signed in", res.error)
+        self.assertEqual((len(calls), len(kept)), (1, 1))
+
+    def test_only_the_newest_debug_logs_are_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"MAKERCHECKER_HOME": home}):
+            logs = config.get_log_path().parent
+            logs.mkdir(parents=True, exist_ok=True)
+            for day in range(10, 25):
+                (logs / f"grok-usage-failed-202612{day}T000000000000Z.log").write_text("old", encoding="utf-8")
+            quota._keep_grok_debug(Path(home) / "missing.log", "new")
+            names = sorted(p.name for p in logs.glob("grok-usage-failed-*.log"))
+        self.assertEqual(len(names), quota.GROK_DEBUG_LOGS_KEPT)
+        self.assertNotIn("grok-usage-failed-20261210T000000000000Z.log", names)
 
 
 if __name__ == "__main__":
