@@ -35,6 +35,7 @@ from runner.state import choose_next_assignment, load_state
 
 from .mcp import MCPDispatcher, is_allowed_origin
 from .oauth import AuthContext, OAuthProvider
+from .search import search_state
 
 # Labels that would make an agent or the runner work on an item that was set aside
 PARK_REMOVES = {"needs-maker", "needs-checker", "needs-nick", "ci-blocked", "approved"}
@@ -234,6 +235,28 @@ class DashboardApp:
             raise ValueError("; ".join(errors))
         atomic_write_json(get_config_path(self.home), cfg.to_dict())
 
+    def _unresolved(self, st: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Needs-nick and attention items, without those just resolved here that the runner has not dropped yet."""
+        needs_nick = [
+            n for n in (st.get("needs_nick") or [])
+            if isinstance(n, dict)
+            and self._resolved_needs_nick.get(f"{n.get('repo')}#{n.get('number')}") != str(n.get("parked_at") or "")
+        ]
+        attention = [
+            a for a in (st.get("attention") or [])
+            if isinstance(a, dict)
+            and self._resolved_attention.get(f"{a.get('repo')}#{a.get('number')}") != str(a.get("since") or "")
+        ]
+        return needs_nick, attention
+
+    def search_items(self, query: str, limit: int = 20) -> dict[str, Any]:
+        """Search the saved state only: no PowerShell, GitHub or quota call, so it answers at once."""
+        with self._lock:
+            cfg = self._load_or_default_config()
+            st = load_state(self.home)
+            needs_nick, attention = self._unresolved(st)
+        return search_state({**st, "needs_nick": needs_nick, "attention": attention}, [w.to_dict() for w in cfg.watched_repos], query, limit)
+
     def get_dashboard_payload(self, gui: accounts.GuiStatus | None = None) -> dict[str, Any]:
         # Slow (starts PowerShell), so run it before taking the lock other requests wait on
         if gui is None:
@@ -267,16 +290,7 @@ class DashboardApp:
                 d.update(self._repo_setup.get(wr.repo) or {})
                 watched_out.append(d)
 
-            raw_needs_nick = [
-                n for n in (st.get("needs_nick") or [])
-                if isinstance(n, dict)
-                and self._resolved_needs_nick.get(f"{n.get('repo')}#{n.get('number')}") != str(n.get("parked_at") or "")
-            ]
-            attention = [
-                a for a in (st.get("attention") or [])
-                if isinstance(a, dict)
-                and self._resolved_attention.get(f"{a.get('repo')}#{a.get('number')}") != str(a.get("since") or "")
-            ]
+            raw_needs_nick, attention = self._unresolved(st)
             return {
                 "now": utc_now_iso(),
                 "accounts": ACCOUNT_METADATA,

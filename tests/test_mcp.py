@@ -490,6 +490,38 @@ class TestMCPEndpoint(unittest.TestCase):
         assert isinstance(resp, dict)
         self.assertEqual(resp["error"]["code"], -32601)
 
+    def _search(self, **arguments: object) -> dict:
+        _, r = self._rpc({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "search_items", "arguments": arguments}})
+        assert isinstance(r, dict)
+        return r["result"]
+
+    def test_search_items_covers_every_list_best_first(self) -> None:
+        st = state.load_state(self.home)
+        st["completed"] = [{"repo": "me/app", "number": 7, "title": "Fix login", "merged_at": "2026-12-30T10:00:00Z", "url": "https://github.com/me/app/pull/7", "maker": "claude", "checker": "grok", "checks": "passed"}]
+        st["parked"] = {"me/app#8": {"repo": "me/app", "issue_number": 8, "pr_number": None, "reason": "Quota too low for login work", "parked_at": "2026-12-31T10:00:00Z"}}
+        st["needs_nick"] = [{"repo": "me/app", "number": 9, "title": "Pick a color", "reason": "needs a choice", "parked_at": "2026-12-31T11:00:00Z"}]
+        st["slots"] = {"1": {"repo": "me/app", "pr_number": 10, "title": "Speed up charts", "role": "maker"}}
+        state.save_state(st, self.home)
+        self.app.gui_detector = lambda: self.fail("search must not start the slow GUI check")
+
+        def found(**arguments: object) -> list[tuple]:
+            return [(r["id"], r["status"]) for r in json.loads(self._search(**arguments)["content"][0]["text"])["results"]]
+
+        self.assertEqual(found(query="fix LOGIN"), [("me/app#7", "completed"), ("me/app#8", "parked")])
+        self.assertEqual(found(query="color"), [("me/app#9", "needs Nick")])
+        self.assertEqual(found(query="charts"), [("me/app#10", "running")])
+        self.assertEqual(found(query="nothing-like-this"), [])
+        self.assertEqual(len(found(query="me/app", limit=2)), 2)
+        logs = json.loads(self._search(query="merged lift_log")["content"][0]["text"])["results"]
+        self.assertEqual((logs[0]["type"], logs[0]["title"]), ("log", "pr_merged"))
+        row = json.loads(self._search(query="parked")["content"][0]["text"])["results"][0]
+        self.assertEqual(row["url"], "https://github.com/me/app/issues/8")
+        self.assertTrue(self._search(query="  ")["isError"])
+
+        # Resolved on the dashboard, but the runner has not polled yet
+        self.app._resolved_needs_nick["me/app#9"] = "2026-12-31T11:00:00Z"
+        self.assertEqual(found(query="color"), [])
+
     def test_tools_list_and_end_to_end_tool_calls(self) -> None:
         status, resp = self._rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         self.assertEqual(status, 200)
@@ -499,6 +531,7 @@ class TestMCPEndpoint(unittest.TestCase):
             "get_status",
             "get_queue",
             "get_logs",
+            "search_items",
             "refresh_quotas",
             "update_assignment",
             "list_github_repos",

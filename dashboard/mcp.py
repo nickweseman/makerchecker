@@ -13,7 +13,7 @@ from .oauth import ALL_SCOPES, SCOPE_READ, SCOPE_WRITE
 if TYPE_CHECKING:
     from .server import DashboardApp
 
-READ_TOOLS = frozenset({"get_status", "get_queue", "get_logs", "list_github_repos"})
+READ_TOOLS = frozenset({"get_status", "get_queue", "get_logs", "search_items", "list_github_repos"})
 WRITE_TOOLS = frozenset(
     {
         "refresh_quotas",
@@ -132,6 +132,31 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "description": "Optional case-insensitive substring filter on event name or message.",
                     },
                 },
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        },
+        {
+            "name": "search_items",
+            "description": (
+                "Search by words across issues and PRs (running, needs Nick, needs a look, waiting on CI, parked, queued "
+                "and the last completed), watched repos, and the last 200 audit log entries. Returns status, date and GitHub link."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Words from a title, repo, number, agent, status, reason or log message. Any word may match; best matches first.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of results (1-50, default 20).",
+                        "minimum": 1,
+                        "maximum": 50,
+                    },
+                },
+                "required": ["query"],
                 "additionalProperties": False,
             },
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
@@ -705,6 +730,10 @@ class MCPDispatcher:
                     or event_filter in str(e.get("message", "")).lower()
                 ]
             return {"count": len(entries[-limit:]), "entries": entries[-limit:]}
+
+        if name == "search_items":
+            raw_limit = args.get("limit")
+            return self.app.search_items(str(args.get("query") or ""), 20 if raw_limit is None else int(raw_limit))
 
         if name == "refresh_quotas":
             payload = self.app.refresh_active_quotas()

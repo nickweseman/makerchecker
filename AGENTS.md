@@ -5,6 +5,7 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2027-01-01)
 
+- **MCP tool `search_items` (requested by Nick 2027-01-01).** One text query over running, needs-nick, attention, CI-waiting, parked, queued and completed items, watched repos, and the audit log tail (`dashboard/search.py`; `makerchecker:read`). It returns `{query, count, results: [{id, type, title, date, status, text, url}]}`, which the index site's `search_all` reads as it is, so keep those field names. It reads saved state only and never runs the slow GUI, GitHub or quota checks, because the index gives a source 3 seconds. The dashboard must be restarted to pick it up.
 - **Grok quota check: longer limit, one retry, saved debug log (approved by Nick 2027-01-01): LIVE since 2027-01-01 11:53 Central (`3daf90b`).**
   - Why: `grok usage --json` first starts Grok's background helper (agent-host daemon), usually in 2-18 s. In streaks it does not come up within the old 30 s limit: every scheduled check from 2026-12-31 21:54 to 2027-01-01 11:27 Central failed, then checks by hand passed in 3-7 s. **Why the helper stalls is not known.** Login, quota, Antigravity, sleep, battery, runner restarts and process priority do not explain it.
   - `check_grok_quota` in `runner/quota.py`: 60 s limit, and a second try after a timeout only. A poll can therefore wait up to 2 minutes on it.
