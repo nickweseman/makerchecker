@@ -5,7 +5,7 @@ Design spec: [maker-checker-spec.md](./maker-checker-spec.md).
 
 ## Status (as of 2027-01-01)
 
-- **Grok quota check: longer limit, one retry, saved debug log (approved by Nick 2027-01-01).**
+- **Grok quota check: longer limit, one retry, saved debug log (approved by Nick 2027-01-01): LIVE since 2027-01-01 11:53 Central (`3daf90b`).**
   - Why: `grok usage --json` first starts Grok's background helper (agent-host daemon), usually in 2-18 s. In streaks it does not come up within the old 30 s limit: every scheduled check from 2026-12-31 21:54 to 2027-01-01 11:27 Central failed, then checks by hand passed in 3-7 s. **Why the helper stalls is not known.** Login, quota, Antigravity, sleep, battery, runner restarts and process priority do not explain it.
   - `check_grok_quota` in `runner/quota.py`: 60 s limit, and a second try after a timeout only. A poll can therefore wait up to 2 minutes on it.
   - Each failed try keeps Grok's `--debug-file` output as `logs\grok-usage-failed-<UTC time>.log` in the runner's home folder (newest 10), and the error names the file.
@@ -407,6 +407,7 @@ Settings and token: [README.md](./README.md). Code: `runner/notify.py` (settings
 
 ## Where work picks up next
 
+- **Not seen yet at wrap-up (2027-01-01 11:55 Central):** the first scheduled Grok check on the new code, due about 12:27. Look for `grok ok` in the next `quota_refresh` line of `runner.jsonl`; until then the dashboard still shows the old 30-second error.
 - **Next Grok quota failure:** read the newest `grok-usage-failed-*.log` after the `daemon::spawn` lines to see where the helper stalls. A kept log followed by a good check means the retry helped.
 - **In progress at 2026-12-30 12:30 Central** (check the labels for the current state): makers running on `home#1` (PR 2 open), `murdoku#1` and `repair_tracker#1`, and `index#3` queued. After each of the first three merges, check in its Pages build log that the migration step ran. Nick's decision for the first three: D1 migrations run inside the Pages build when `CF_PAGES_BRANCH=master`, with the token and account ID as Production variables, and no GitHub Actions deploy path. Both values are in the secrets store for those apps.
 - **`maker-deploy` cannot read Workers logs or KV, or edit DNS.** An item that needs those (`index#3` A5 may) ends in `needs-nick` unless a synthetic test is accepted.
